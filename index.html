@@ -1254,9 +1254,11 @@ if(!(S.schema >= 15)){
   /* ---- v15: lean mass range ±1, and a field to set it -------------------
      The range was fixed at ±2 with nothing in Setup to change it, so a 2
      here is always the old default rather than a choice. Alex asked for ±1
-     (Nov 2026); from here it is a Setup field. pm so a synced older profile
-     doesn't win it back. */
-  if(+S.profile.leanMassBand === 2){ S.profile.leanMassBand = 1; S.pm = Date.now(); }
+     (Nov 2026); from here it is a Setup field. NOT pm: bumping it made a
+     second device that opened this build later win every sync on the spot,
+     and push its stale goal and phases over newer ones. A device that pulls a
+     newer profile takes that one's range with it, which is the right one. */
+  if(+S.profile.leanMassBand === 2) S.profile.leanMassBand = 1;
   S.schema = 15;
 }
 Store.save(S);
@@ -1371,31 +1373,53 @@ function trendWeightAt(d){
   }
   return n ? s/n : arr[arr.length-1].w;
 }
-/* The weight the PLAN reads: the 7-day average of the dry mornings only.
-   After a trip the plain average is made of exactly the mornings carrying
-   its water. On 27 Oct 2026 that was a single 90.1 kg morning against 87.25
-   before the cottage, and the plan read it as nearly three kilos gained: the
-   forecast went four weeks late, the phase was chosen by water, and the
-   muscle-loss ceiling priced the water as fat, which made it look roomier
-   than it was. So the plan skips the mornings measured burn skips
-   (waterMorning), and when the last week has none, it uses the week up to
-   the last dry morning: weight held at maintenance on a break hasn't gone
-   anywhere. With nothing to go on it is the plain trend. The Trend tab still
-   shows every morning. */
-function dryWeightAt(d){
-  var arr = sortedWeights(), end = null, s = 0, n = 0;
+/* The weight the PLAN reads: the 7-day trend without the mornings that are
+   still carrying a break's water. After a trip the plain average is made of
+   exactly those mornings. On 27 Oct 2026 that was a single 90.1 kg morning
+   against 87.25 before the cottage, and the plan read it as nearly three
+   kilos gained: the forecast went four weeks late, the phase was chosen by
+   water, and the muscle-loss ceiling priced the water as fat, which made it
+   look roomier than it was.
+
+   So when the last week holds any morning measured burn would skip
+   (waterMorning), the plan averages the other mornings instead, and if that
+   leaves fewer than DRY_MIN it reaches further back for dry ones, never past
+   DRY_BACK days. A first version took any number, so one stray morning set
+   the phase on its own; and it would look back four weeks, so someone who
+   simply stopped logging food was run off a weight from weeks ago. Weight
+   held at maintenance on a break hasn't gone anywhere, so reaching back over
+   one is fair; past a fortnight it is a different weight. With no water
+   mornings, nothing weighed this week, or nothing dry to go on, it is the
+   plain trend, and nothing claims otherwise. The Trend tab always shows
+   every morning. */
+var DRY_MIN = 3, DRY_BACK = 14;
+function dryWeightInfo(d){
+  var arr = sortedWeights(), week = shift(d, -6), limit = shift(d, -(DRY_BACK - 1));
+  var recent = 0, wet = 0, dry = [];
   for(var i = arr.length-1; i >= 0; i--){
     var q = arr[i];
     if(q.d > d) continue;
-    if(end === null){
-      if(dayDiff(d, q.d) > 28) break;
-      if(waterMorning(q.d)) continue;
-      end = q.d;
-    }
-    if(q.d < shift(end, -6)) break;
-    if(!waterMorning(q.d)){ s += +q.w; n++; }
+    if(q.d < limit) break;
+    var inWeek = q.d >= week, isWet = waterMorning(q.d);
+    if(inWeek){ recent++; if(isWet) wet++; }
+    if(!isWet && (inWeek || dry.length < DRY_MIN)) dry.push(q);
   }
-  return n ? s/n : trendWeightAt(d);
+  var plain = trendWeightAt(d);
+  if(!recent || !wet || !dry.length) return {w:plain, plain:true, trend:plain, wet:0};
+  var s = 0;
+  dry.forEach(function(q){ s += +q.w; });
+  return {w:s/dry.length, plain:false, trend:plain, wet:wet, n:dry.length, from:dry[dry.length-1].d};
+}
+function dryWeightAt(d){ return dryWeightInfo(d).w; }
+/* The note that goes with it: which mornings were left out and why, from
+   what was actually done, so it can't describe a break that wasn't there. */
+function dryWeightNote(d){
+  var di = dryWeightInfo(d);
+  if(di.plain || Math.abs(di.trend - di.w) < 0.1) return "";
+  return 'from '+di.n+' dry morning'+(di.n === 1 ? '' : 's')+
+    (di.from < shift(d, -6) ? ' back to '+fmtShortMid(di.from) : '')+': the 7-day average says '+
+    nw(di.trend)+', but '+di.wet+' of its mornings came within '+WATER_MORNINGS+' days of a '+
+    'maintenance or unlogged day, while the scale was still carrying water';
 }
 
 /* Days since the most recent weigh-in on or before d, or 0 if there is one
@@ -1424,12 +1448,12 @@ function bandLabel(i){
   var lo = +b.above || 0;
   var hi = i > 0 ? (+bs[i-1].above || 0) : 0;
   if(i === 0)            return "above " + n1(lo);
-  if(lo <= 0){
-    /* The floor band only runs down to the goal: past it the deficit comes
-       off (goalMaint). "82 \u2192 80" says where it ends; "below 82" didn't. */
-    var gw = +S.profile.goalWeight || 0;
-    return gw > 0 && gw < hi ? n1(hi) + " \u2192 " + n1(gw) : "below " + n1(hi);
-  }
+  /* A phase the goal falls inside only runs down to the goal: past it the
+     deficit comes off (goalMaint). "82 \u2192 80" says where it ends; "below
+     82" didn't, and neither did "86 \u2192 84" with a goal of 85. */
+  var gw = +S.profile.goalWeight || 0;
+  if(gw > Math.max(0, lo) && gw < hi) return n1(hi) + " \u2192 " + n1(gw);
+  if(lo <= 0)            return "below " + n1(hi);
   return n1(hi) + " \u2192 " + n1(lo);
 }
 /* THE DEFICIT CEILING.
@@ -1486,8 +1510,12 @@ function goalSince(){
   var goal = +S.profile.goalWeight;
   if(!(goal > 0)) return null;
   if(_goalCache && _goalCache.goal === goal) return _goalCache.since;
+  /* Reached by the weight the plan reads (dryWeightAt), so the plan can't
+     say "at or past your goal" while the deficit is still on because a
+     water morning held the plain trend 0.3 above it. */
   var ma = movingAvg(sortedWeights(), 7), since = null;
-  for(var i=0;i<ma.length;i++) if(ma[i].n >= 3 && ma[i].avg <= goal){ since = ma[i].d; break; }
+  for(var i=0;i<ma.length;i++)
+    if(ma[i].n >= 3 && ma[i].avg <= goal + 3 && dryWeightAt(ma[i].d) <= goal){ since = ma[i].d; break; }
   _goalCache = {goal:goal, since:since};
   return since;
 }
@@ -1504,10 +1532,11 @@ function goalMaint(d){
      and at most GOAL_REFILL_MAX above it, so a fortnight of eating well past
      maintenance is not quietly adopted as the new normal. */
   var settled = dayDiff(d, since) >= GOAL_SETTLE_DAYS;
-  var hold = settled ? Math.max(goal, Math.min(goal + GOAL_REFILL_MAX,
-               trendWeightAt(shift(since, GOAL_SETTLE_DAYS)))) : goal;
+  var t14 = settled ? trendWeightAt(shift(since, GOAL_SETTLE_DAYS)) : goal;
+  var hold = settled ? Math.max(goal, Math.min(goal + GOAL_REFILL_MAX, t14)) : goal;
   var nudge = settled && tw > hold + GOAL_BAND;
   return {since:since, goal:goal, hold:hold, refill:hold - goal, settled:settled,
+          rise: settled ? t14 - trendWeightAt(since) : 0, capped: settled && t14 > goal + GOAL_REFILL_MAX,
           over:tw - hold, nudge:nudge,
           deficit: nudge ? Math.round(GOAL_NUDGE * tw * kcalPerKg() / 7 / 25) * 25 : 0};
 }
@@ -1711,7 +1740,12 @@ function windowDay(d){
 }
 function targetRate(d){
   var def = deficitFor(d || today);
-  var mid = def * 7 / kcalPerKg();
+  /* The rate expected is the forecast's: the deficit plus what the scale says
+     the model misses (zero while that is in your targets). Judging against
+     the bare deficit called a pace the plan card was counting on "faster
+     than intended" and told you to eat 200 more to undo it. */
+  var ex = def > 0 ? measuredExtra() : 0;
+  var mid = (def + ex) * 7 / kcalPerKg();
   var tol = Math.max(0.1, Math.min(0.8, +S.profile.rateTol || 0.35));
   /* A maintenance phase has a target rate of zero, and a percentage of zero is
      still zero — which collapsed the band to the single point [0,0] and left
@@ -1737,7 +1771,7 @@ function targetRate(d){
     return {mid:0, low:(rebounding ? -1.60 : -0.45), high:0.30,
             deficit:def, hold:true, windowDay:wd, rebounding:rebounding};
   }
-  return {mid:mid, low:mid*(1-tol), high:mid*(1+tol), deficit:def, hold:false};
+  return {mid:mid, low:mid*(1-tol), high:mid*(1+tol), deficit:def, extra:ex, hold:false};
 }
 
 /* =================================================================
@@ -2133,15 +2167,17 @@ function computeCalibration(){
      refusing everything. Whole weeks because bodyweight has a weekly rhythm,
      up at the weekend and down midweek.
 
-     The first CAL_SETTLE days on the scale are left out once there is enough
-     after them. Tracking usually starts with a cut or a restart, and that is
-     when the glycogen comes off: 93.9 to 91.1 kg in five days at the end of
-     August 2026 here, which the halves test, diluted across nine weeks, let
-     through, and which added about 30 kcal/day to the reading. */
+     The first CAL_SETTLE days on the scale are always left out. Tracking
+     usually starts with a cut or a restart, and that is when the glycogen
+     comes off: 93.9 to 91.1 kg in five days at the end of August 2026 here,
+     which the halves test, diluted across nine weeks, let through. They were
+     kept while there were fewer than four weeks of history, and on 15 Sep
+     that read +135 kcal/day off exactly that drop, so the page now waits for
+     four weeks before it says anything. */
   var CAL_MAX_SPAN = 91, CAL_MIN_SPAN = 14, CAL_SETTLE = 14;
   var full = dayDiff(last, arr[0].d);
-  var avail = Math.min(CAL_MAX_SPAN, full - CAL_SETTLE >= CAL_MIN_SPAN ? full - CAL_SETTLE : full);
-  if(avail < CAL_MIN_SPAN) return false;
+  if(full - CAL_SETTLE < CAL_MIN_SPAN) return false;
+  var avail = Math.min(CAL_MAX_SPAN, full - CAL_SETTLE);
   avail -= avail % 7;                      // still at least CAL_MIN_SPAN
 
   /* Each day over the longest range, once. Intake runs over the half-open
@@ -2164,6 +2200,8 @@ function computeCalibration(){
   for(var span = avail; span >= CAL_MIN_SPAN; span -= 7){
     var c = calWindow(arr, ledger, shift(last, -span), last);
     if(!c) continue;
+    c.longest = span === avail;                       // all the usable history
+    c.capped = full - CAL_SETTLE >= CAL_MAX_SPAN;     // and there was more
     if(!c.suspect) return c;
     shortest = c;
   }
@@ -2228,11 +2266,15 @@ function calWindow(arr, ledger, from, last){
      Left unchecked this concludes the model UNDER-estimates your burn and
      offers to raise your targets, on the strength of water you already lost.
 
-     So compare the measured rate against what the deficits actually in force
-     could physically produce. Well outside that, and the window is telling
-     you about body water, not about your metabolism. */
+     So compare the measured rate against what could physically produce it:
+     the deficits in force, or what you actually ate if that was further
+     under, whichever is more. Against the plan alone, a stretch of eating
+     well under the target with a perfectly good model read as "2.1x faster
+     than the calories can explain". Well outside that, and the window is
+     telling you about body water, not about your metabolism. */
   var plannedPerDay = planned / n / E;
-  var ratio = plannedPerDay > 0 ? kgPerDay/plannedPerDay : 0;
+  var allowPerDay = Math.max(plannedPerDay, (modeled - intake) / E);
+  var ratio = allowPerDay > 0 ? kgPerDay/allowPerDay : 0;
 
   /* A fast rate on its own is AMBIGUOUS, and that is the trap. Losing quicker
      than the deficit predicts means either you dumped water, or the model
@@ -2243,18 +2285,18 @@ function calWindow(arr, ledger, from, last){
      do not come back, so a transient shows up as loss that is front-loaded
      and then decelerates. A model that is simply wrong leaves the same excess
      in both halves of the window. So fit each half on its own and compare
-     them, as loss rates at the plan's own deficit, so that a phase change
+     them, as loss rates at one common deficit, so that a phase change
      inside the window is not mistaken for a slowdown. */
   var frontLoaded = false, r1 = null, r2 = null, h1 = [], h2 = [];
   pts.forEach(function(p){ (p.t < n/2 ? h1 : h2).push(p); });
   if(h1.length >= 4 && h2.length >= 4){
-    r1 = plannedPerDay - fitSlope(h1, "y");   // kg/day over the first half
-    r2 = plannedPerDay - fitSlope(h2, "y");   // kg/day over the second half
+    r1 = allowPerDay - fitSlope(h1, "y");     // kg/day over the first half
+    r2 = allowPerDay - fitSlope(h2, "y");     // kg/day over the second half
     /* decelerating sharply, and the early half beyond what calories allow */
     frontLoaded = r1 > Math.max(r2 * 1.5, r2 + 0.02) &&
-                  plannedPerDay > 0 && r1 > plannedPerDay * 1.25;
+                  allowPerDay > 0 && r1 > allowPerDay * 1.25;
   }
-  var suspect = plannedPerDay > 0 &&
+  var suspect = allowPerDay > 0 &&
                 (frontLoaded || ratio > 2.0 || ratio < -0.5);
 
   /* SHRINKAGE. The raw reading is the slope of a noisy line, and applying it
@@ -2270,22 +2312,24 @@ function calWindow(arr, ledger, from, last){
      worth depends on how much of it is lean, so it is good to about 10%, and
      10% of the energy in the weight you lose is an error no amount of
      history removes. Without that second part three months of data would
-     earn nearly full weight; with it the weight tops out near 0.85. That is
-     deliberate: if this is going to be wrong, it should be wrong low. At 14
-     days lambda is about 0.15, so a wild reading barely moves anything. */
+     earn nearly full weight; with it the weight tops out at lambdaMax, about
+     0.85 to 0.95, lower the faster you lose. That is deliberate: if this is
+     going to be wrong, it should be wrong low. At 14 days lambda is about
+     0.15, so a wild reading barely moves anything. */
   var seNoise = 4400 * E / 7700 / Math.max(1, n - 7);
   var seE = 0.10 * Math.abs(kgPerDay) * E, TAU = 260;
   var SE = Math.sqrt(seNoise*seNoise + seE*seE);
   var lambda = (TAU*TAU) / (TAU*TAU + SE*SE);
+  var lambdaMax = (TAU*TAU) / (TAU*TAU + seE*seE);
   var shrunk = 1 + lambda * (factor - 1);
   var clamped = Math.max(0.85, Math.min(1.15, shrunk));
 
   return { intake:intake, modeled:modeled, trueTDEE:trueTDEE, factor:factor,
-           shrunk:shrunk, lambda:lambda, se:SE, clamped:clamped,
+           shrunk:shrunk, lambda:lambda, lambdaMax:lambdaMax, se:SE, clamped:clamped,
            extra:modeled * (clamped - 1),  // kcal/day beyond the model, as applied
            days:n, span:span, dietDays:n, off:span - n,
            coverage: n/span, mornings:pts.length, wet:wet,
-           kgPerDay:kgPerDay, plannedPerDay:plannedPerDay, ratio:ratio,
+           kgPerDay:kgPerDay, plannedPerDay:plannedPerDay, allowPerDay:allowPerDay, ratio:ratio,
            suspect:suspect, frontLoaded:frontLoaded, r1:r1, r2:r2,
            from:from, to:last };
 }
@@ -3041,13 +3085,14 @@ function deficitWhy(d){
   var gm = goalMaint(d);
   if(gm) return gm.nudge
     ? "Goal reached, but your trend has drifted "+n1(gm.over)+" kg above "+
-      (gm.refill >= 0.1 ? "your living weight of " : "")+n1(gm.hold)+" kg \u2014 a small deficit nudges it back."
+      (gm.capped ? "" : gm.refill >= 0.1 ? "your living weight of " : "")+n1(gm.hold)+" kg"+
+      (gm.capped ? ", the most put down to glycogen and water," : "")+" \u2014 a small deficit nudges it back."
     : gm.settled
     ? "Goal reached: holding "+n1(gm.hold)+" kg. The deficit stays off while your trend is within "+
       n1(GOAL_BAND)+" kg of it."
     : "Goal reached: the deficit is off, and for two weeks the scale may rise as glycogen refills.";
   if(!S.plan || S.plan.mode !== "auto") return "Set by hand in Setup.";
-  var tw = dryWeightAt(d), b = planBandFor(tw), wetBy = trendWeightAt(d) - tw;
+  var tw = dryWeightAt(d), b = planBandFor(tw), wetNote = dryWeightNote(d);
   var idx = (S.plan.bands||[]).indexOf(b);
   /* trendWeightAt averages the 7 days up to d and, failing that, falls back to
      the most recent reading of ANY age. That fallback is silent, and the band
@@ -3055,7 +3100,7 @@ function deficitWhy(d){
      in a phase you have already eaten your way out of. Say how old it is. */
   var stale = weighStaleness(d);
   return b ? ("Plan phase "+bandLabel(idx)+", from a trend weight of "+nw(tw)+" kg"+
-              (wetBy >= 0.1 ? " without the water from your break" : "")+
+              (wetNote ? " ("+wetNote+")" : "")+
               (stale >= 999
                 ? " \u2014 a placeholder, because nothing has been weighed yet"
                 : stale > 7
@@ -3160,7 +3205,8 @@ function bfChange(days){
     if(arr[i].d >= from && arr[i].d <= d0){ ok = true; break; }
   }
   if(!ok) return null;
-  var a = bfPct(trendWeightAt(d0)), b = bfPct(trendWeightAt(today));
+  /* the plan's weight at both ends, so a trip's water is not read as fat */
+  var a = bfPct(dryWeightAt(d0)), b = bfPct(dryWeightAt(today));
   if(a === null || b === null) return null;
   return {from:a, to:b, delta:b - a, days:days};
 }
@@ -3812,12 +3858,12 @@ function bfSection(){
   if(!sortedWeights().length) return h + '<div class="empty">Log a morning weight and this '+
     'becomes a number.</div></div>';
 
-  var w = trendWeightAt(today), p = bfPct(w), f = fatKg(w);
+  var w = dryWeightAt(today), p = bfPct(w), f = fatKg(w);
   if(p === null) return h + '<div class="empty">\u2014</div></div>';
   var lean = w - f, ch = bfChange(28);
   var pill = "";
   if(ch){
-    var dp = ch.delta, dk = fatKg(trendWeightAt(shift(today,-28)));
+    var dp = ch.delta, dk = fatKg(dryWeightAt(shift(today,-28)));
     var dfat = (dk === null) ? null : f - dk;
     var cls = dp <= -0.25 ? "g" : dp >= 0.25 ? "r" : "o";
     var sgn = function(v){ return (v > 0 ? "+" : "\u2212") + n1(Math.abs(v)); };
@@ -3859,13 +3905,14 @@ function bfSection(){
 }
 function viewTrends(){
   var P=S.profile, arr=sortedWeights(), h=brandLine()+'<h1 class="t-large">Trend</h1>';
-  /* The trend weight, not the last reading. This drives "Now", "To go" and the
-     body-fat figure; the headline card at the top of this same tab shows the
-     7-day average, and the forecast under it is computed from the trend too.
-     Using latestWeight() here printed a different answer to "what do I weigh"
-     five screens apart, on the tab whose entire purpose is numbers you can
-     trust — and it moved with one heavy morning. */
-  var J = judged(), w = arr.length ? trendWeightAt(today) : latestWeight(), span = null;
+  /* The weight the plan reads (dryWeightAt), not the last reading. This
+     drives "Now" and "To go", beside the plan's own date. Using latestWeight()
+     here printed a different answer to "what do I weigh" five screens apart,
+     on the tab whose entire purpose is numbers you can trust, and it moved
+     with one heavy morning; the plain trend did the same after a trip,
+     saying 90.1 under a plan card that said 87.5. The headline card at the
+     top still shows the plain 7-day average, every morning in it. */
+  var J = judged(), w = arr.length ? dryWeightAt(today) : latestWeight(), span = null;
   if(arr.length < 2){
     h += '<div class="card"><div class="empty">Log your morning weight for about a week.<br>'+
       'Then this page tells you whether to eat more or less — based on what the scale actually did.</div></div>';
@@ -3939,9 +3986,9 @@ function calibrationSection(){
   var c = calibration(), P = S.profile;
   var h = '<h2 class="t-section" style="margin:26px 0 8px 4px">Measured burn</h2><div class="card">';
   if(!c){
-    return h + '<div class="empty">Needs about two weeks with food logged most days and '+
-      'regular weigh-ins.<br>Then this works out what you actually burn, rather than what the '+
-      'formulas guess.</div></div>';
+    return h + '<div class="empty">Needs about four weeks of regular weigh-ins with food logged '+
+      'most days. The first two are left out: that is when glycogen and its water come off.<br>'+
+      'Then this works out what you actually burn, rather than what the formulas guess.</div></div>';
   }
   /* Quote the factor that is actually APPLIED. The pill used to print the raw
      ratio while the button six lines below applied the clamped, shrunk one, so
@@ -3966,7 +4013,7 @@ function calibrationSection(){
     if(clean <= today) clean = shift(today, 1);
     return h +
       '<div class="kv"><span>Scale says you lost</span><span>'+n1(c.kgPerDay*7)+' kg/wk</span></div>'+
-      '<div class="kv"><span>Your deficits allow</span><span>'+n1(c.plannedPerDay*7)+' kg/wk</span></div>'+
+      '<div class="kv"><span>Your calories allow</span><span>'+n1(c.allowPerDay*7)+' kg/wk</span></div>'+
       (c.frontLoaded
         ? '<div class="kv"><span>First half of the window</span><span>'+n1(c.r1*7)+' kg/wk</span></div>'+
           '<div class="kv"><span>Second half</span><span>'+n1(c.r2*7)+' kg/wk</span></div>'
@@ -3989,10 +4036,13 @@ function calibrationSection(){
           c.span+'-day window sits after the drop, around <b>'+
           new Date(clean+"T12:00").toLocaleDateString(undefined,{day:"numeric",month:"long"})+
           '</b>, this page starts telling you something real. Until then the plan’s '+
-          'forecast runs at the pace its deficits say.'+
+          'forecast runs at the pace its deficits say'+
+          /* calFactor returns 1 for a window like this, so the correction is
+             paused, not "using this window" as the button used to say. */
+          (on ? ', and the correction is paused: your targets are on the model.' : '.')+
         '</div>'+
         (on ? '<div style="margin-top:11px"><button class="btn danger ctl" data-press '+
-              'onclick="toggleCal()">Turn the correction off \u2014 it is using this window</button></div>' : '')+
+              'onclick="toggleCal()">Turn the correction off</button></div>' : '')+
       '</div></div>';
   }
   /* The difference in kcal, as it is actually used: in the forecast while the
@@ -4013,9 +4063,13 @@ function calibrationSection(){
            across 28 days" read like an arithmetic slip. */
         'Worked back from '+c.days+' logged days across '+(c.span+1)+' days of weigh-ins, from '+
         fmtShortMid(c.from)+': day by day, what the model says you burned against what you ate, '+
-        'and how much faster than that '+c.mornings+' mornings on the scale came down. That is '+
-        'all your history after your first fortnight on the scale, up to 13 weeks, so a new week '+
-        'only nudges it. '+
+        'and how much '+(raw >= 0 ? 'faster' : 'slower')+' than that '+c.mornings+
+        ' mornings on the scale came down. '+
+        (c.longest
+          ? 'That is all your history after your first fortnight on the scale'+
+            (c.capped ? ', up to 13 weeks' : '')+', so a new week only nudges it. '
+          : 'Longer stretches of your history failed the water check, so it reads the last '+
+            (c.span+1)+' days. ')+
         (c.wet ? c.wet+' morning'+(c.wet===1?'':'s')+' within '+WATER_MORNINGS+' days of a day off the '+
           'diet '+(c.wet===1?'is':'are')+' left out, while the scale was still carrying '+
           'the water. ' : '')+
@@ -4036,7 +4090,8 @@ function calibrationSection(){
         'which is only known to about 10%, are worth about \u00b1'+Math.round(c.se)+
         ' kcal/day between them. So the reading is blended with the model at '+
         Math.round(c.lambda*100)+'%, which errs low on purpose'+
-        (c.lambda < 0.8 ? ' and rises toward about 85% as your history grows' : '')+
+        (c.lambdaMax - c.lambda >= 0.05 ? ' and rises toward about '+Math.round(c.lambdaMax*100)+
+          '% as your history grows' : '')+
         ': the raw arithmetic says '+(raw>0?'+':'')+Math.round(raw)+'%, and '+
         (off>0?'+':'')+Math.round(off)+'% is what actually gets used.'+
       '</div>'+
@@ -4159,8 +4214,9 @@ function ratePill(rate, trIn){
     return '<span class="pill o">'+t+' · more than a pause should move</span>';
   }
   if(rate < 0) return '<span class="pill r">gaining '+n1(-rate)+' kg/week</span>';
-  if(rate < tr.low)  return '<span class="pill o">'+t+' · slower than the '+n1(tr.mid)+' this deficit implies</span>';
-  if(rate > tr.high) return '<span class="pill o">'+t+' · faster than the '+n1(tr.mid)+' this deficit implies</span>';
+  var why = tr.extra ? ' your deficit and measured burn imply' : ' this deficit implies';
+  if(rate < tr.low)  return '<span class="pill o">'+t+' · slower than the '+n1(tr.mid)+why+'</span>';
+  if(rate > tr.high) return '<span class="pill o">'+t+' · faster than the '+n1(tr.mid)+why+'</span>';
   return '<span class="pill g">'+t+' · on target</span>';
 }
 function adviceCard(J, P){
@@ -4266,6 +4322,11 @@ function planForecast(){
               real:real, rate:rate, from:w, to:floor, weeks:drop/rate, pause:pause, start:d, end:end});
     w = floor; d = end;
   }
+  /* The loop stops early on a phase with no deficit (or one a negative
+     measured extra cancels out). Say where, or the total row would print
+     the last phase's date as the date of the goal. */
+  out.stuck = w > goal + 0.05;
+  out.stopAt = w;
   return out;
 }
 /* Finnish renders a short date as "1.1.", which is unambiguous only if you
@@ -4285,6 +4346,7 @@ function fmtShort(dstr){
 function fmtShortMid(dstr){ return fmtShort(dstr).replace(/\.$/, ""); }
 function etaText(){
   var f = planForecast();
+  if(f.stuck) return "not on this plan";
   if(!f.length) return "reached";
   return fmtShort(f[f.length-1].end);
 }
@@ -4293,7 +4355,7 @@ function etaText(){
    each one lands — recomputed from your real trend weight every time you
    open it, so it's a forecast rather than a screenshot of a table. */
 function planSection(){
-  var f = planForecast(), tw = dryWeightAt(today), ex = measuredExtra(), wetBy = trendWeightAt(today) - tw;
+  var f = planForecast(), tw = dryWeightAt(today), ex = measuredExtra(), wetNote = dryWeightNote(today);
   var cur_b = planBandFor(tw), win = planWindowFor(today), gm = !win && goalMaint(today);
   var exKcal = Math.abs(Math.round(ex/5)*5), exShown = exKcal >= 10;
   var h = '<div class="sectionhead"><h2 class="t-section">The plan</h2>'+
@@ -4306,15 +4368,21 @@ function planSection(){
       '<div class="t-sub" style="color:var(--label2);line-height:1.5">'+
       (gm.nudge
         ? 'Your trend is '+n1(gm.over)+' kg above '+
-          (gm.refill >= 0.1 ? 'your living weight of '+n1(gm.hold)+' kg' : 'the goal')+', past the '+
+          (gm.capped ? n1(gm.hold)+' kg, the most the app puts down to glycogen and water ('+
+              n1(GOAL_REFILL_MAX)+' above the goal)'
+            : gm.refill >= 0.1 ? 'your living weight of '+n1(gm.hold)+' kg' : 'the goal')+', past the '+
           n1(GOAL_BAND)+' kg the scale is allowed to wander, so a deficit of '+gm.deficit+
           ' brings it back slowly \u2014 about 0.15% of body weight a week. Not tracking? Eating '+
           'a little less for a couple of weeks does the same.'
         : 'Your trend reached '+n1(gm.goal)+' kg on '+fmtShortMid(gm.since)+', so the deficit is off. '+
           (gm.settled
-            ? (gm.refill >= 0.1
-                ? 'Two weeks at maintenance put '+n1(gm.refill)+' kg of glycogen and its water back, '+
-                  'none of it fat, so your living weight is '+n1(gm.hold)+' kg. ' : '')+
+            ? (gm.capped
+                ? 'The scale went up '+n1(gm.rise)+' kg in your first two weeks at maintenance, more '+
+                  'than glycogen and its water account for, so the app holds you at '+n1(gm.hold)+
+                  ' kg, '+n1(GOAL_REFILL_MAX)+' above the goal. '
+                : gm.refill >= 0.1
+                ? 'Two weeks at maintenance put the scale up '+n1(gm.rise)+' kg: glycogen and its '+
+                  'water, none of it fat. So your living weight is '+n1(gm.hold)+' kg. ' : '')+
               'The deficit stays off while the trend is within '+n1(GOAL_BAND)+' kg of '+n1(gm.hold)+'.'
             : 'For the first two weeks the scale is allowed to rise: coming off a deficit puts '+
               'glycogen and its water back on, usually 1 to 2 kg, and none of it is fat. Where it '+
@@ -4345,8 +4413,7 @@ function planSection(){
         : ' \u2192')+
       ' about <b>'+n1(real*7/kcalPerKg())+
       ' kg/week</b>, '+pct1(real*7/kcalPerKg()/tw*100)+' of body weight. Trend weight '+nw(tw)+' kg'+
-      (wetBy >= 0.1 ? ' without the water from your break: the 7-day average says '+nw(tw + wetBy)+
-        ', but the mornings since are still carrying it, so the plan runs from before' : '')+
+      (wetNote ? ', '+wetNote : '')+
       (function(){
         var st = weighStaleness(today);
         if(st >= 999) return ' \u2014 but there is no weigh-in at all yet, so this is a '+
@@ -4374,8 +4441,13 @@ function planSection(){
       '</div></div>';
   }
 
+  /* A phase with no deficit (or one a negative measured extra cancels) has
+     nothing to forecast, and the goal below it is not on this plan. */
+  var stuckNote = f.stuck ? 'The phase from '+n1(f.stopAt)+' kg has '+
+    (ex < 0 ? 'no deficit left once the model\u2019s overestimate of your burn is counted' : 'no deficit')+
+    ', so the forecast stops there. Give it a deficit in Setup to see the rest.' : '';
   if(!f.length){
-    if(!gm) h += '<div class="empty">At or past your goal weight.</div>';
+    if(!gm) h += '<div class="empty">'+(f.stuck ? stuckNote : 'At or past your goal weight.')+'</div>';
   } else {
     h += '<div class="kv" style="color:var(--label2);font-size:13px">'+
       '<span>Phase</span><span>Deficit \u00b7 kg/wk \u00b7 lands</span></div>';
@@ -4392,7 +4464,8 @@ function planSection(){
         '<span>'+Math.round(p.deficit)+' \u00b7 '+n1(p.rate)+' \u00b7 '+fmtShort(p.end)+'</span></div>';
     });
     h += '<div class="kv tot"><span>At '+n1(+S.profile.goalWeight||84)+' kg</span><span>'+
-      fmtShort(f[f.length-1].end)+'</span></div>';
+      (f.stuck ? 'not on this plan' : fmtShort(f[f.length-1].end))+'</span></div>';
+    if(f.stuck) h += '<div class="note" style="border-top:.5px solid var(--sep)">'+stuckNote+'</div>';
     if(exShown) h += '<div class="note" style="border-top:.5px solid var(--sep)">'+
       'The kg/wk column counts the ~'+exKcal+' kcal a day you burn '+(ex > 0 ? 'beyond' : 'short of')+
       ' the model (Measured burn, below), so each deficit runs about that much '+
