@@ -500,7 +500,7 @@ var Store = {
   save: function(d){ if(!this.ok) return false; try{ localStorage.setItem(KEY, JSON.stringify(d)); return true; }catch(e){ return false; } }
 };
 
-var SCHEMA = 14;
+var SCHEMA = 15;
 var TKEY = "hiillos_gh_token";   // token lives OUTSIDE S so exports can't leak it
 
 var DEFAULT_PROFILE = {
@@ -525,7 +525,7 @@ var DEFAULT_PROFILE = {
      confident goal weight quietly launders the uncertainty out of sight.
      A bioimpedance scale is worth about ±4 kg here; a careful visual read
      against a waist trend, about ±2. Set 0 to show one number again. */
-  leanMassBand:2,
+  leanMassBand:1,
   /* Share of each kilo lost that comes off as lean rather than fat. 0.15 is
      the good-outcome figure for someone lifting and eating enough protein;
      0.25 is ordinary; 0 would be perfect and is not a thing that happens.
@@ -1250,6 +1250,15 @@ if(!(S.schema >= 14)){
   });
   S.schema = 14;
 }
+if(!(S.schema >= 15)){
+  /* ---- v15: lean mass range ±1, and a field to set it -------------------
+     The range was fixed at ±2 with nothing in Setup to change it, so a 2
+     here is always the old default rather than a choice. Alex asked for ±1
+     (Nov 2026); from here it is a Setup field. pm so a synced older profile
+     doesn't win it back. */
+  if(+S.profile.leanMassBand === 2){ S.profile.leanMassBand = 1; S.pm = Date.now(); }
+  S.schema = 15;
+}
 Store.save(S);
 }
 
@@ -1415,7 +1424,12 @@ function bandLabel(i){
   var lo = +b.above || 0;
   var hi = i > 0 ? (+bs[i-1].above || 0) : 0;
   if(i === 0)            return "above " + n1(lo);
-  if(lo <= 0)            return "below " + n1(hi);
+  if(lo <= 0){
+    /* The floor band only runs down to the goal: past it the deficit comes
+       off (goalMaint). "82 \u2192 80" says where it ends; "below 82" didn't. */
+    var gw = +S.profile.goalWeight || 0;
+    return gw > 0 && gw < hi ? n1(hi) + " \u2192 " + n1(gw) : "below " + n1(hi);
+  }
   return n1(hi) + " \u2192 " + n1(lo);
 }
 /* THE DEFICIT CEILING.
@@ -1466,7 +1480,7 @@ function planBandFor(w){
    settle, and a small deficit worth 0.15% of body weight a week nudges you
    back. Lowering the goal in Setup is how you keep cutting: a goal the trend
    hasn't reached yet puts the bands straight back in charge. */
-var GOAL_BAND = 0.7, GOAL_SETTLE_DAYS = 14, GOAL_NUDGE = 0.0015;
+var GOAL_BAND = 0.7, GOAL_SETTLE_DAYS = 14, GOAL_NUDGE = 0.0015, GOAL_REFILL_MAX = 2.0;
 var _goalCache = null;
 function goalSince(){
   var goal = +S.profile.goalWeight;
@@ -1481,8 +1495,20 @@ function goalMaint(d){
   var since = goalSince();
   if(!since || d < since) return null;
   var goal = +S.profile.goalWeight, tw = trendWeightAt(d);
-  var nudge = tw > goal + GOAL_BAND && dayDiff(d, since) >= GOAL_SETTLE_DAYS;
-  return {since:since, goal:goal, over:tw - goal, nudge:nudge,
+  /* THE LIVING WEIGHT. The band used to sit on the goal itself, so the 1 to 2
+     kg of glycogen and water that two weeks at maintenance puts back pushed
+     the trend past it, and on day 14 the nudge switched on to take that water
+     off again: a deficit aimed at nothing, for as long as you held the goal.
+     So the weight held is where the trend SETTLED after the refill, read on
+     day GOAL_SETTLE_DAYS: measured, not guessed. It is never below the goal,
+     and at most GOAL_REFILL_MAX above it, so a fortnight of eating well past
+     maintenance is not quietly adopted as the new normal. */
+  var settled = dayDiff(d, since) >= GOAL_SETTLE_DAYS;
+  var hold = settled ? Math.max(goal, Math.min(goal + GOAL_REFILL_MAX,
+               trendWeightAt(shift(since, GOAL_SETTLE_DAYS)))) : goal;
+  var nudge = settled && tw > hold + GOAL_BAND;
+  return {since:since, goal:goal, hold:hold, refill:hold - goal, settled:settled,
+          over:tw - hold, nudge:nudge,
           deficit: nudge ? Math.round(GOAL_NUDGE * tw * kcalPerKg() / 7 / 25) * 25 : 0};
 }
 /* What the plan says TODAY should be — ignoring any frozen value. */
@@ -3014,10 +3040,12 @@ function deficitWhy(d){
   if(win) return "Maintenance window" + (win.label ? " ("+esc(win.label)+")" : "") + ".";
   var gm = goalMaint(d);
   if(gm) return gm.nudge
-    ? "Goal reached, but your trend has drifted "+n1(gm.over)+" kg above "+n1(gm.goal)+
-      " — a small deficit nudges it back."
-    : "Goal reached: holding "+n1(gm.goal)+" kg. The deficit stays off while your trend is within "+
-      n1(GOAL_BAND)+" kg of it.";
+    ? "Goal reached, but your trend has drifted "+n1(gm.over)+" kg above "+
+      (gm.refill >= 0.1 ? "your living weight of " : "")+n1(gm.hold)+" kg \u2014 a small deficit nudges it back."
+    : gm.settled
+    ? "Goal reached: holding "+n1(gm.hold)+" kg. The deficit stays off while your trend is within "+
+      n1(GOAL_BAND)+" kg of it."
+    : "Goal reached: the deficit is off, and for two weeks the scale may rise as glycogen refills.";
   if(!S.plan || S.plan.mode !== "auto") return "Set by hand in Setup.";
   var tw = dryWeightAt(d), b = planBandFor(tw), wetBy = trendWeightAt(d) - tw;
   var idx = (S.plan.bands||[]).indexOf(b);
@@ -4146,7 +4174,7 @@ function adviceCard(J, P){
        toward, so this card must not hand out an adjustment. */
     var gm = !win && goalMaint(today);
     var why = win ? "for "+esc(win.label || "this pause")
-            : gm ? "to hold "+n1(gm.goal)+" kg" : "for this pause";
+            : gm ? "to hold "+n1(gm.hold)+" kg" : "for this pause";
     msg = (rate >= tr.low && rate <= tr.high)
       ? "You are eating at maintenance "+why+", so a flat scale is the plan "+
         "working, not stalling."+
@@ -4274,16 +4302,23 @@ function planSection(){
   if(gm){
     h += '<div style="padding:14px 16px">'+
       '<div class="t-head" style="margin-bottom:4px">'+(gm.nudge ? 'Back toward ' : 'Holding ')+
-        n1(gm.goal)+' kg</div>'+
+        n1(gm.hold)+' kg</div>'+
       '<div class="t-sub" style="color:var(--label2);line-height:1.5">'+
       (gm.nudge
-        ? 'Your trend is '+n1(gm.over)+' kg above the goal, past the '+n1(GOAL_BAND)+
-          ' kg the scale is allowed to wander, so a deficit of '+gm.deficit+
-          ' brings it back slowly \u2014 about 0.15% of body weight a week.'
-        : 'Your trend reached the goal on '+fmtShortMid(gm.since)+', so the deficit is off. '+
-          'It stays off while the trend is within '+n1(GOAL_BAND)+' kg of '+n1(gm.goal)+
-          ' — coming off a deficit puts glycogen and its water back on, and that is not '+
-          'fat coming back.')+
+        ? 'Your trend is '+n1(gm.over)+' kg above '+
+          (gm.refill >= 0.1 ? 'your living weight of '+n1(gm.hold)+' kg' : 'the goal')+', past the '+
+          n1(GOAL_BAND)+' kg the scale is allowed to wander, so a deficit of '+gm.deficit+
+          ' brings it back slowly \u2014 about 0.15% of body weight a week. Not tracking? Eating '+
+          'a little less for a couple of weeks does the same.'
+        : 'Your trend reached '+n1(gm.goal)+' kg on '+fmtShortMid(gm.since)+', so the deficit is off. '+
+          (gm.settled
+            ? (gm.refill >= 0.1
+                ? 'Two weeks at maintenance put '+n1(gm.refill)+' kg of glycogen and its water back, '+
+                  'none of it fat, so your living weight is '+n1(gm.hold)+' kg. ' : '')+
+              'The deficit stays off while the trend is within '+n1(GOAL_BAND)+' kg of '+n1(gm.hold)+'.'
+            : 'For the first two weeks the scale is allowed to rise: coming off a deficit puts '+
+              'glycogen and its water back on, usually 1 to 2 kg, and none of it is fat. Where it '+
+              'settles becomes your living weight, and the app holds you there.'))+
       ' To keep cutting, lower the goal weight in Setup and the phases take over again.</div></div>';
   } else if(win){
     h += '<div style="padding:14px 16px">'+
@@ -4886,6 +4921,8 @@ function viewSetup(){
     numRow("Height","", P.height, "setP('height',this.value)", "1", "cm")+
     numRow("Lean mass","fat-free weight from the scale · drives Katch-McArdle and your goal weight",
       P.leanMass, "setP('leanMass',this.value)", "0.1", "kg")+
+    numRow("Lean mass range","how sure you are of it · the body-fat ranges and the amber "+
+      "muscle-loss line use its edges", P.leanMassBand, "setP('leanMassBand',this.value)", "0.5", "\u00b1 kg")+
     '<div class="row"><div class="grow"><div class="ttl wrap t-body">Resting metabolism</div>'+
       '<div class="sub2 t-foot">'+bmrBasis(today)+' \u2192 '+Math.round(bmrAt(today))+' kcal'+
       /* Katch-McArdle is the better formula ONLY when lean mass is measured
