@@ -2166,8 +2166,16 @@ function computeCalibration(){
      Longest first: the start of a cut sheds glycogen and its water fast, and
      a window holding that reads front-loaded (below). Then the next week
      shorter is tried, and so on, so it uses as much as is clean rather than
-     refusing everything. Whole weeks because bodyweight has a weekly rhythm,
-     up at the weekend and down midweek.
+     refusing everything.
+
+     NOT snapped to whole weeks. It was, for the weekly rhythm (up at the
+     weekend, down midweek), but snapping made the start slide forward a day
+     every day for six days and then jump back a week, over whatever mornings
+     sat there: in early November 2026 that walked the reading 95, 109, 129
+     on three consecutive days while the history itself said +178 to +181
+     throughout. Fixed to the day after the first fortnight, a new day only
+     adds to the end. Over six weeks or more the weekday bias it guarded
+     against is a few kcal.
 
      The first CAL_SETTLE days on the scale are always left out. Tracking
      usually starts with a cut or a restart, and that is when the glycogen
@@ -2180,7 +2188,6 @@ function computeCalibration(){
   var full = dayDiff(last, arr[0].d);
   if(full - CAL_SETTLE < CAL_MIN_SPAN) return false;
   var avail = Math.min(CAL_MAX_SPAN, full - CAL_SETTLE);
-  avail -= avail % 7;                      // still at least CAL_MIN_SPAN
 
   /* Each day over the longest range, once. Intake runs over the half-open
      range [from, last): the last morning's weight was taken before that day's
