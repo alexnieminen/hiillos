@@ -654,6 +654,8 @@ var DEFAULT_PROFILE = {
   goalWeight:75, goalBF:15,
   rateTol:0.35,       // ±35% around the rate your deficit implies = "on target"
   calibrate:0,        // apply the measured-TDEE correction
+  extraMode:"measured", // where that extra burn comes from: "measured" or "fixed"
+  extraFixed:100,     // kcal/day, used when extraMode is "fixed"
 
   ghRepo:"", ghPath:"hiillos.json", ghAuto:1
 };
@@ -2193,7 +2195,7 @@ function computeCalibration(){
      intake against a projected-TEF burn compares two different days. */
   var ledger = [];
   for(var k = shift(last, -avail); k < last; k = shift(k, 1))
-    ledger.push(calOffDay(k) ? {d:k, off:true}
+    ledger.push(calOffDay(k) ? {d:k, off:true, blank:!eaten(k).k}
       : {d:k, off:false, intake:eaten(k).k, modeled:burn(k, true).actual, planned:deficitFor(k)});
 
   var shortest = null;
@@ -2226,23 +2228,42 @@ function calWindow(arr, ledger, from, last){
      number this page exists to find. With a steady deficit it is the same
      answer the straight line gave.
 
-     Two rules on top:
-     - The clock runs on DIET days. Off days are taken as breaking even, which
-       for a pause is the plan and for a night out is the honest guess.
-       Sharing the loss over calendar days spread a fortnight's loss over
-       three weeks whenever a week of maintenance sat inside it, and
-       under-read your burn by about 250 kcal a day.
+     Three rules on top:
+     - The clock runs on DIET days. Short stretches off (a night out, a
+       weekend) are taken as breaking even: for a pause that is the plan and
+       for a night out it is the honest guess. Sharing the loss over calendar
+       days spread a fortnight's loss over three weeks whenever a week of
+       maintenance sat inside it, and under-read your burn by about 250 kcal
+       a day.
+     - An UNTRACKED break, CAL_BREAK_DAYS or more off in a row with mostly
+       nothing logged, cuts the history into separate stretches, each with
+       its own level, and only the slope within them is used. Taking a week
+       away as breaking even put whatever really happened there into the
+       slope: walk London for eight days, come back 0.4 kg lighter, and the
+       page credited that to your diet days and read about 55 kcal a day too
+       high (Nov 2026). Now what the scale did across one doesn't count.
+       A LOGGED maintenance stretch stays joined up: the September 2026 exam
+       week was eaten at maintenance and logged, the scale came back where it
+       left, and cutting there threw that away and left the reading leaning
+       on the slow-draining mornings after it, which read +335 and failed the
+       water check.
      - Mornings the scale is still carrying a pause's water are left out (see
        waterMorning). They are about glycogen, not fat. */
-  var tOf = {}, cum = {}, t = 0, D = 0, n = 0, intake = 0, modeled = 0, planned = 0;
+  var tOf = {}, cum = {}, segOf = {}, t = 0, D = 0, n = 0, intake = 0, modeled = 0, planned = 0;
+  var seg = 0, run = 0, blank = 0;
+  function isBreak(){ return run >= CAL_BREAK_DAYS && blank * 2 >= run; }
   ledger.forEach(function(x){
     if(x.d < from) return;
-    tOf[x.d] = t; cum[x.d] = D;
+    if(!x.off && isBreak()) seg++;               // the first diet day after a break
+    run = x.off ? run + 1 : 0;
+    blank = x.off ? blank + (x.blank ? 1 : 0) : 0;
+    tOf[x.d] = t; cum[x.d] = D; segOf[x.d] = seg;
     if(x.off) return;
     t++; n++; D += x.modeled - x.intake;
     intake += x.intake; modeled += x.modeled; planned += x.planned;
   });
-  tOf[last] = t; cum[last] = D;
+  if(isBreak()) seg++;                          // the last morning comes after one
+  tOf[last] = t; cum[last] = D; segOf[last] = seg;
   if(n < 10) return null;
   intake /= n; modeled /= n;
   if(modeled <= 0) return null;
@@ -2250,8 +2271,11 @@ function calWindow(arr, ledger, from, last){
   arr.forEach(function(q){
     if(q.d < from || q.d > last) return;
     if(waterMorning(q.d)){ wet++; return; }
-    pts.push({t:tOf[q.d], w:+q.w, y:+q.w + cum[q.d]/E});
+    pts.push({t:tOf[q.d], w:+q.w, y:+q.w + cum[q.d]/E, s:segOf[q.d]});
   });
+  var segsUsed = {};
+  pts.forEach(function(p){ segsUsed[p.s] = 1; });
+  var breaks = Object.keys(segsUsed).length - 1;  // breaks with mornings on both sides
   // enough mornings, spread across the window, or the line is a guess
   if(pts.length < 8 || pts[pts.length-1].t - pts[0].t < 10) return null;
   var extraRaw = -fitSlope(pts, "y") * E;  // kcal/day the model leaves out
@@ -2328,7 +2352,7 @@ function calWindow(arr, ledger, from, last){
            shrunk:shrunk, lambda:lambda, lambdaMax:lambdaMax, se:SE, clamped:clamped,
            extra:modeled * (clamped - 1),  // kcal/day beyond the model, as applied
            days:n, span:span, dietDays:n, off:span - n,
-           coverage: n/span, mornings:pts.length, wet:wet,
+           coverage: n/span, mornings:pts.length, wet:wet, breaks:breaks,
            kgPerDay:kgPerDay, plannedPerDay:plannedPerDay, allowPerDay:allowPerDay, ratio:ratio,
            suspect:suspect, frontLoaded:frontLoaded, r1:r1, r2:r2,
            from:from, to:last };
@@ -2339,7 +2363,7 @@ function calWindow(arr, ledger, from, last){
    this app's own history the scale was back on its line by the second or
    third morning, after an exam week and after a weekend away alike, so three
    mornings after any day off the diet are left out of the line. */
-var WATER_MORNINGS = 3;
+var WATER_MORNINGS = 3, CAL_BREAK_DAYS = 3;
 function waterMorning(d){
   for(var i = 1; i <= WATER_MORNINGS; i++) if(calOffDay(shift(d, -i))) return true;
   return false;
@@ -2358,16 +2382,46 @@ function calOffDay(d){
   var x = peek(d);
   return d < today && !(x && x.entries && x.entries.length);
 }
-/* Least-squares slope of p[key] (default w) against t. */
+/* Least-squares slope of p[key] (default w) against t. Points carrying a
+   stretch number p.s each get their stretch's own level, and only the slope
+   is shared: the jump between two stretches is never read as a rate. */
 function fitSlope(pts, key){
-  var f = key || "w", n = pts.length, mt = 0, mw = 0, sxx = 0, sxy = 0;
-  pts.forEach(function(p){ mt += p.t; mw += p[f]; });
-  mt /= n; mw /= n;
-  pts.forEach(function(p){ sxx += (p.t-mt)*(p.t-mt); sxy += (p.t-mt)*(p[f]-mw); });
+  var f = key || "w", g = {}, sxx = 0, sxy = 0;
+  pts.forEach(function(p){
+    var s = p.s || 0, G = g[s] || (g[s] = {n:0, t:0, v:0, ps:[]});
+    G.n++; G.t += p.t; G.v += p[f]; G.ps.push(p);
+  });
+  Object.keys(g).forEach(function(s){
+    var G = g[s], mt = G.t / G.n, mv = G.v / G.n;
+    G.ps.forEach(function(p){ sxx += (p.t-mt)*(p.t-mt); sxy += (p.t-mt)*(p[f]-mv); });
+  });
   return sxx > 0 ? sxy/sxx : 0;
+}
+/* WHERE THE EXTRA COMES FROM. Measured (the default) reads it off the scale
+   and moves as the history does. Fixed is a figure you set, for when you
+   trust your own read more: in November 2026 the measured figure rose to
+   +140 after London, which the page has to take as eaten at maintenance,
+   and Alex had good reason to think he lost weight there and that his real
+   figure was nearer 100. Either way it is used in one place only: your
+   targets (correction on) or the forecast (off). */
+var EXTRA_FIXED_MAX = 400;
+function extraFixed(){
+  if(S.profile.extraMode !== "fixed") return null;
+  return Math.max(-EXTRA_FIXED_MAX, Math.min(EXTRA_FIXED_MAX, pnum(S.profile.extraFixed, 0)));
+}
+/* A fixed figure goes into the targets the same way a measured one does, as
+   a factor on the model's burn, sized so the AVERAGE day gets exactly what
+   you set: the measured window's average burn when there is one, today's
+   raw model when there isn't. Busy days get a little more, rest days a
+   little less, as with the measured factor. */
+function extraFactor(fx){
+  var c = calibration(), base = (c && c.modeled > 0) ? c.modeled : burn(today, true).total;
+  return base > 0 ? Math.max(0.85, Math.min(1.15, 1 + fx / base)) : 1;
 }
 function calFactor(){
   if(!S.profile.calibrate) return 1;
+  var fx = extraFixed();
+  if(fx !== null) return extraFactor(fx);    // yours, whatever the scale window says
   var c = calibration();
   /* `suspect` used to be cosmetic: it greyed out a pill and changed nothing.
      So a correction switched on during a clean window kept multiplying every
@@ -2386,6 +2440,8 @@ function calFactor(){
    with either. */
 function measuredExtra(){
   if(S.profile.calibrate) return 0;
+  var fx = extraFixed();
+  if(fx !== null) return fx;
   var c = calibration();
   return (c && !c.suspect) ? c.extra : 0;
 }
@@ -3004,7 +3060,8 @@ function paintPane(pane, d, sp, instant){
         Math.round(b.total + b.drift)+' \u2014 '+
         (mostlyCal
           ? 'and that is your <b>measured burn correction</b>'+
-            (c0 ? ' (×'+n2(c0.clamped)+', worked out from '+c0.span+' days of '+
+            (extraFixed() !== null ? ' (the '+Math.round(extraFixed())+' kcal a day you set)'
+              : c0 ? ' (×'+n2(c0.clamped)+', worked out from '+c0.span+' days of '+
               'weigh-ins)' : '')+', which came in after this day was recorded. '+
             'Nothing in Setup moved.'
           : 'that belongs to the settings that changed, not to this day.')+
@@ -3378,7 +3435,8 @@ function viewToday(d){
       '<div class="kv"><span>Digesting (TEF)<br><span class="t-cap js-tefsub" '+
         'style="color:var(--label3)"></span></span><span class="js-tef">'+
         Math.round(b.tef)+'</span></div>'+
-      (Math.abs(b.cal - 1) >= 0.005 ? '<div class="kv"><span>Measured correction'+
+      (Math.abs(b.cal - 1) >= 0.005 ? '<div class="kv"><span>'+(extraFixed() !== null && isToday
+          ? 'Your extra burn' : 'Measured correction')+
         (isToday ? '' : '<br><span class="t-cap" style="color:var(--label3)">the one this day was priced with</span>')+
         '</span><span>\u00d7'+n2(b.cal)+'</span></div>' : '')+
       '<div class="note js-actual"></div>'+
@@ -3983,12 +4041,36 @@ function viewTrends(){
 /* The model is a good estimate. Your body is the measurement. Once there's
    enough history, this compares the two and lets the measurement win. */
 function calibrationSection(){
-  var c = calibration(), P = S.profile;
-  var h = '<h2 class="t-section" style="margin:26px 0 8px 4px">Measured burn</h2><div class="card">';
+  var c = calibration(), P = S.profile, fx = extraFixed(), on = !!P.calibrate;
+  var sel = "background:var(--raised);border-radius:8px";
+  var sgn = function(v){ return (v < 0 ? '\u2212' : '+') + Math.abs(Math.round(v)); };
+  var h = '<h2 class="t-section" style="margin:26px 0 8px 4px">Measured burn</h2>'+
+    '<div class="seg" style="margin-bottom:12px">'+
+      '<button onclick="setExtraMode(\'measured\')" style="'+(fx === null ? sel : '')+'">Measured</button>'+
+      '<button onclick="setExtraMode(\'fixed\')" style="'+(fx !== null ? sel : '')+'">Fixed amount</button>'+
+    '</div><div class="card">';
+  /* The figure you set, where it goes, and the switch: the same in every
+     state of the measurement, because a fixed figure doesn't need one. */
+  var fixedRows = fx === null ? '' :
+    numRow("Your extra burn", "kcal a day beyond the model, used instead of the measured figure",
+      P.extraFixed, "setP('extraFixed',this.value)", "5", "kcal")+
+    '<div class="kv"><span>'+(on ? 'In your targets' : 'Counted in the forecast')+'</span><span>'+
+      sgn(fx)+' kcal/day</span></div>';
+  var toggle = '<div style="margin-top:11px"><button class="btn '+(on?'danger':'sec')+' ctl" data-press '+
+    'onclick="toggleCal()">'+(on?'Take it out of my targets':'Put it in my targets')+'</button></div>';
+  var fixedText = fx === null ? '' :
+    (on ? 'Your '+sgn(fx)+' is in your targets, so you eat it: the deficit is the one the plan says, '+
+          'and the forecast runs at the plan\u2019s own pace.'
+        : 'Your targets still come from the model, so each diet day runs about '+Math.abs(fx)+' '+
+          (fx >= 0 ? 'deeper' : 'shallower')+' than the plan says, and <b>the plan\u2019s forecast counts '+
+          'your '+sgn(fx)+'</b>. Or put it in your targets instead.');
   if(!c){
     return h + '<div class="empty">Needs about four weeks of regular weigh-ins with food logged '+
       'most days. The first two are left out: that is when glycogen and its water come off.<br>'+
-      'Then this works out what you actually burn, rather than what the formulas guess.</div></div>';
+      'Then this works out what you actually burn, rather than what the formulas guess.</div>'+
+      (fx === null ? '' : fixedRows+'<div style="padding:12px 16px;border-top:.5px solid var(--sep)">'+
+        '<div class="t-sub" style="color:var(--label2);line-height:1.5">There is no measurement yet, '+
+        'so your own figure is all there is. '+fixedText+'</div>'+toggle+'</div>')+'</div>';
   }
   /* Quote the factor that is actually APPLIED. The pill used to print the raw
      ratio while the button six lines below applied the clamped, shrunk one, so
@@ -3998,7 +4080,6 @@ function calibrationSection(){
     ? '<span class="pill r">this window is not usable</span>'
     : Math.abs(off) < 4 ? '<span class="pill g">model is within '+Math.abs(Math.round(off))+'%</span>'
     : '<span class="pill o">model is '+(off>0?"under":"over")+' by '+Math.abs(Math.round(off))+'%</span>';
-  var on = !!P.calibrate;
 
   if(c.suspect){
     /* Wait until the whole window sits after the swing. */
@@ -4018,6 +4099,7 @@ function calibrationSection(){
         ? '<div class="kv"><span>First half of the window</span><span>'+n1(c.r1*7)+' kg/wk</span></div>'+
           '<div class="kv"><span>Second half</span><span>'+n1(c.r2*7)+' kg/wk</span></div>'
         : '<div class="kv"><span>Ratio</span><span>'+n1(c.ratio)+'\u00d7 too fast</span></div>')+
+      fixedRows+
       '<div style="padding:12px 16px;border-top:.5px solid var(--sep)">'+
         '<div style="margin-bottom:7px">'+pill+'</div>'+
         '<div class="t-sub" style="color:var(--label2);line-height:1.5">'+
@@ -4035,13 +4117,16 @@ function calibrationSection(){
           '<br><br>Nothing is wrong with your logging. It clears itself: once the whole '+
           c.span+'-day window sits after the drop, around <b>'+
           new Date(clean+"T12:00").toLocaleDateString(undefined,{day:"numeric",month:"long"})+
-          '</b>, this page starts telling you something real. Until then the plan’s '+
-          'forecast runs at the pace its deficits say'+
+          '</b>, this page starts telling you something real. '+
           /* calFactor returns 1 for a window like this, so the correction is
-             paused, not "using this window" as the button used to say. */
-          (on ? ', and the correction is paused: your targets are on the model.' : '.')+
+             paused, not "using this window" as the button used to say. A fixed
+             figure doesn't come from the window, so it carries on. */
+          (fx !== null ? 'Your fixed '+sgn(fx)+' doesn\u2019t depend on it and is still used. '+fixedText
+            : 'Until then the plan’s forecast runs at the pace its deficits say'+
+              (on ? ', and the correction is paused: your targets are on the model.' : '.'))+
         '</div>'+
-        (on ? '<div style="margin-top:11px"><button class="btn danger ctl" data-press '+
+        (fx !== null ? toggle
+          : on ? '<div style="margin-top:11px"><button class="btn danger ctl" data-press '+
               'onclick="toggleCal()">Turn the correction off</button></div>' : '')+
       '</div></div>';
   }
@@ -4049,12 +4134,13 @@ function calibrationSection(){
      correction is off, in your targets while it is on. Never in both, or the
      forecast would count food you were already told to eat. */
   var ex = Math.round(c.extra/5)*5, exAbs = Math.abs(ex);
+  var measuredRow = '<div class="kv"><span>'+(fx !== null ? 'Measured now' :
+    on ? 'In your targets' : 'Counted in the forecast')+'</span><span>'+sgn(ex)+' kcal/day</span></div>';
   return h +
     '<div class="kv"><span>You actually burn</span><span>'+Math.round(c.trueTDEE)+' kcal/day</span></div>'+
     '<div class="kv"><span>The model says</span><span>'+Math.round(c.modeled)+' kcal/day</span></div>'+
     '<div class="kv"><span>Average intake</span><span>'+Math.round(c.intake)+' kcal/day</span></div>'+
-    '<div class="kv"><span>'+(on ? 'In your targets' : 'Counted in the forecast')+'</span><span>'+
-      (ex < 0 ? '−' : '+')+exAbs+' kcal/day</span></div>'+
+    measuredRow+fixedRows+
     '<div style="padding:12px 16px;border-top:.5px solid var(--sep)">'+
       '<div style="margin-bottom:7px">'+pill+'</div>'+
       '<div class="t-sub" style="color:var(--label2);line-height:1.5">'+
@@ -4074,9 +4160,16 @@ function calibrationSection(){
           'diet '+(c.wet===1?'is':'are')+' left out, while the scale was still carrying '+
           'the water. ' : '')+
         (c.off ? c.off+' maintenance, untracked or not-fully-logged day'+(c.off===1?' is':'s are')+
-          ' left out and taken as breaking even, so the loss is shared over the '+c.dietDays+
-          ' days you were actually dieting. ' : '')+
-        '<br><br>'+(Math.abs(off) < 4 ? 'That’s close enough that the model is doing its job'+
+          ' left out, so the loss is shared over the '+c.dietDays+' days you were actually dieting. '+
+          (c.breaks ? 'Across '+(c.breaks === 1 ? 'the break' : 'the '+c.breaks+' breaks')+' of '+
+            CAL_BREAK_DAYS+' or more days you didn\u2019t log, whatever the scale did is left out too, so '+
+            'a trip you lost or gained on can\u2019t move this; shorter or logged ones are taken as '+
+            'breaking even. '
+          : 'They are taken as breaking even. ') : '')+
+        '<br><br>'+
+        (fx !== null ? 'You\u2019ve set it to <b>'+sgn(fx)+'</b> instead of the measured '+sgn(ex)+
+            ', so that is what is used. '+fixedText
+        : (Math.abs(off) < 4 ? 'That’s close enough that the model is doing its job'+
           (on || exAbs < 10 ? '. ' : ', but '+exAbs+' a day still adds up over a phase. ') : '')+
         (on
           ? 'It is in your targets (×'+n2(c.clamped)+'), so you eat it: the deficit is the one '+
@@ -4085,7 +4178,7 @@ function calibrationSection(){
           : 'Your targets still come from the model, so each diet day runs about '+exAbs+' '+
             (ex > 0 ? 'deeper' : 'shallower')+' than the plan says, and <b>the plan’s forecast '+
             'counts it</b>. Or put it in your targets instead: they '+(ex > 0 ? 'go up' : 'come down')+
-            ' by about '+exAbs+', and the plan runs at its own pace.')+
+            ' by about '+exAbs+', and the plan runs at its own pace.'))+
         '<br><br>Over '+c.span+' days the scale\u2019s noise and the energy in a kilo of you, '+
         'which is only known to about 10%, are worth about \u00b1'+Math.round(c.se)+
         ' kcal/day between them. So the reading is blended with the model at '+
@@ -4094,15 +4187,20 @@ function calibrationSection(){
           '% as your history grows' : '')+
         ': the raw arithmetic says '+(raw>0?'+':'')+Math.round(raw)+'%, and '+
         (off>0?'+':'')+Math.round(off)+'% is what actually gets used.'+
-      '</div>'+
-      '<div style="margin-top:11px"><button class="btn '+(on?'danger':'sec')+' ctl" data-press '+
-        'onclick="toggleCal()">'+(on?'Take it out of my targets':'Put it in my targets')+'</button></div>'+
+      '</div>'+toggle+
     '</div></div>';
 }
 function toggleCal(){
   S.profile.calibrate = S.profile.calibrate ? 0 : 1;
   S.pm = Date.now(); save(); render();
-  toast(S.profile.calibrate ? "Measured burn is in your targets" : "Targets back on the model");
+  toast(S.profile.calibrate ? (extraFixed() !== null ? "Your extra burn is in your targets"
+                                                     : "Measured burn is in your targets")
+                            : "Targets back on the model");
+}
+function setExtraMode(m){
+  S.profile.extraMode = m === "fixed" ? "fixed" : "measured";
+  S.pm = Date.now(); save(); render();
+  toast(m === "fixed" ? "Using your fixed figure" : "Using the measured figure");
 }
 
 /* Waist read against the scale. This is the pairing that actually tells you
