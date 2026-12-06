@@ -4727,7 +4727,7 @@ function bulkPlanSection(){
   var win = planWindowFor(today), sNow = win ? 0 : surplusFor(today), bd = bulkDay(today);
   var gainFull = Math.max(0, (full - ex) * 7 / Eg), ramping = !win && sNow < full;
   var w = dryWeightAt(today), bf = bfPct(w), hM = pnum(S.profile.height, 0) / 100, lb = leanBand();
-  function ffmi(wt){ return lb && hM > 1.2 ? leanAtWeight(lb.at0, wt) / (hM*hM) : null; }
+  function ffmi(wt){ return lb && hM > 1.2 ? ffmiAdj(leanAtWeight(lb.at0, wt), hM) : null; }
   /* weight on a given day: today's, plus each day's surplus at what a gained
      kilo is worth (a window's days at maintenance, an extra burn netted off) */
   function dayGain(k){
@@ -4784,22 +4784,27 @@ function bulkPlanSection(){
   return h + '</div>';
 }
 /* FFMI: lean mass for your height, which is what a build is actually
-   measured by: lean / height\u00b2, and the usual height adjustment (+6.1 for
-   every metre under 1.8). An estimate, exactly as good as the lean mass
-   under it. */
+   measured by: lean / height\u00b2, then the usual height adjustment (Kouri
+   et al. 1995: +6.1 for every metre under 1.8, minus over it). The adjusted
+   figure leads, because the reference points (about 20 trained, 22 athletic,
+   25 near the natural limit) are adjusted ones, and the plain figure flatters
+   anyone tall: at 187 cm it read 0.4 higher against the same marks. An
+   estimate, exactly as good as the lean mass under it. */
+function ffmiAdj(lean, hM){ return lean / (hM*hM) + 6.1 * (1.8 - hM); }
 function ffmiSection(){
   var lb = leanBand(), hM = pnum(S.profile.height, 0) / 100;
   if(!lb || !(hM > 1.2)) return '';
-  var w = dryWeightAt(today), lean = leanAtWeight(lb.at0, w), f = lean / (hM*hM), adj = f + 6.1 * (1.8 - hM);
-  var to22 = Math.max(0, 22 * hM * hM - lean), bb = isBulk() ? bulkBase() : null;
+  var w = dryWeightAt(today), lean = leanAtWeight(lb.at0, w), f = lean / (hM*hM), adj = ffmiAdj(lean, hM);
+  var to22 = Math.max(0, (22 - 6.1 * (1.8 - hM)) * hM * hM - lean), bb = isBulk() ? bulkBase() : null;
   var gained = bb && w > bb.w ? lean - cutLeanAt(lb.at0, bb.w) : 0;
   function pos(v){ return Math.max(0, Math.min(100, (v - 16) / 10 * 100)); }
   return '<h2 class="t-section" style="margin:26px 0 8px 4px">FFMI</h2><div class="card">'+
     '<div style="padding:14px 16px 8px">'+
       '<div style="display:flex;align-items:baseline;gap:8px"><span class="t-large" style="line-height:1">'+
-        n1(f)+'</span><span class="t-sub" style="color:var(--label2)">'+n1(adj)+' adjusted for your height</span></div>'+
+        n1(adj)+'</span><span class="t-sub" style="color:var(--label2)">adjusted for your height \u00b7 '+
+        n1(f)+' plain</span></div>'+
       '<div style="position:relative;height:8px;border-radius:4px;background:var(--fill);margin:14px 0 24px">'+
-        '<i style="position:absolute;left:0;top:0;bottom:0;width:'+pos(f)+'%;border-radius:4px;background:var(--ember)"></i>'+
+        '<i style="position:absolute;left:0;top:0;bottom:0;width:'+pos(adj)+'%;border-radius:4px;background:var(--ember)"></i>'+
         [20, 22, 24].map(function(m){
           return '<span style="position:absolute;left:'+pos(m)+'%;top:-3px;width:1.5px;height:14px;background:var(--label3)"></span>'+
             '<span class="t-cap" style="position:absolute;left:'+pos(m)+'%;top:15px;transform:translateX(-50%);'+
