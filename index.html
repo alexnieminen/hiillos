@@ -695,7 +695,7 @@ var DEFAULT_PLAN = {
   /* Bulk: surplus over the burn once the ramp is done, ramp weeks (the first
      at maintenance), the day it started, the share of a gained kilo taken as
      muscle, and the body-fat line where it suggests a short cut. */
-  bulk:{surplus:250, rampWeeks:3, start:null, leanShare:0.5, bfLimit:18},
+  bulk:{surplus:250, rampWeeks:3, start:null, leanShare:0.5, bfLimit:18, fromDeficit:0},
   mode:"auto",              // "auto" = the bands decide | "manual" = profile.deficit
   /* Placeholder phases. Edit them in Setup, or let a synced device replace
      them. The shape is the point: a bigger deficit while there is more fat to
@@ -1298,7 +1298,7 @@ if(!(S.schema >= 16)){
      Everything until now was a cut. Default to that, with the bulk's
      settings ready for when it's switched on. Not pm, for the reason above. */
   if(!S.plan.goal) S.plan.goal = "cut";
-  if(!S.plan.bulk) S.plan.bulk = {surplus:250, rampWeeks:3, start:null, leanShare:0.5, bfLimit:18};
+  if(!S.plan.bulk) S.plan.bulk = {surplus:250, rampWeeks:3, start:null, leanShare:0.5, bfLimit:18, fromDeficit:0};
   S.schema = 16;
 }
 Store.save(S);
@@ -1600,13 +1600,32 @@ function bulkRampEnd(){ return shift(bulkStart(), bulkRampWeeks() * 7); }
    thousand more calories you have to find room for, and it lands on top of
    the glycogen refill, so the first weeks read as water anyway. So the first
    week is maintenance and the surplus comes in weekly steps: 0, a third, two
-   thirds, all of it, for a three-week ramp. */
+   thirds, all of it, for a three-week ramp.
+
+   It can also start BELOW maintenance (fromDeficit), as a way out of a cut:
+   from a deficit of 400 over three weeks it goes -400, -200, 0, +200, so a
+   cut eases off into Christmas at maintenance and the surplus follows. */
+function bulkFrom(){ return Math.max(0, Math.min(BULK_MAX, pnum(S.plan.bulk.fromDeficit, 0))); }
+function rampValue(step){
+  var wk = bulkRampWeeks(), full = bulkFull(), from = bulkFrom();
+  if(!wk) return full;
+  return Math.round((-from + (full + from) * Math.min(1, step / wk)) / 25) * 25;
+}
 function surplusFor(d){
   if(!bulking(d)) return 0;
-  var wk = bulkRampWeeks(), full = bulkFull();
-  if(!wk) return full;
-  var step = Math.floor(bulkDay(d) / 7);
-  return Math.round(full * Math.min(1, step / wk) / 25) * 25;
+  return rampValue(Math.floor(bulkDay(d) / 7));
+}
+/* The glycogen refill starts when eating reaches maintenance: the first step
+   of the ramp at or above zero, so the bulk's start with no deficit to ease
+   out of, or a few weeks in with one. */
+function bulkRefillStart(){
+  var st = bulkStart(); if(!st) return null;
+  for(var k = 0; k <= bulkRampWeeks(); k++) if(rampValue(k) >= 0) return shift(st, 7 * k);
+  return bulkRampEnd();
+}
+function bulkRefillDay(d){
+  var rs = bulkRefillStart();
+  return rs && bulking(d) && (d || today) >= rs ? dayDiff(d || today, rs) : -1;
 }
 /* WHAT A GAINED KILO IS WORTH. A lost kilo on a cut is mostly fat, about
    8,260 kcal. A lean bulk adds muscle too, and muscle is three-quarters water:
@@ -1826,7 +1845,7 @@ function recordedTarget(d){
 function windowDay(d){
   var w = planWindowFor(d || today);
   if(w) return Math.max(1, dayDiff(d || today, w.from) + 1);
-  var bd = bulkDay(d || today);
+  var bd = bulkRefillDay(d || today);
   if(bd >= 0 && bd < BULK_REFILL_DAYS) return bd + 1;
   var gm = goalMaint(d || today);
   return gm && !gm.nudge ? Math.max(1, dayDiff(d || today, gm.since) + 1) : 0;
@@ -1846,7 +1865,7 @@ function targetRate(d){
      that isn't fat, the same way a pause does. */
   var gain = def < 0 ? -(def + ex) * 7 / kcalPerKgGain() : 0;
   if(gain > 0.02){
-    var bd = bulkDay(d || today), refill = bd >= 0 && bd < BULK_REFILL_DAYS;
+    var bd = bulkRefillDay(d || today), refill = bd >= 0 && bd < BULK_REFILL_DAYS;
     var wid = Math.max(gain * tol, 0.15);
     return {mid:-gain, low:-(gain + wid) - (refill ? 1.2 : 0), high:-(gain - wid),
             deficit:def, extra:ex, hold:false, bulk:true, gain:gain, refill:refill, bulkDay:bd};
@@ -2307,7 +2326,7 @@ function computeCalibration(){
   for(var k = shift(last, -avail); k < last; k = shift(k, 1))
     ledger.push(calOffDay(k) ? {d:k, off:true, blank:!eaten(k).k}
       : {d:k, off:false, intake:eaten(k).k, modeled:burn(k, true).actual, planned:deficitFor(k),
-         E:bulking(k) ? kcalPerKgGain() : kcalPerKg()});
+         E:bulking(k) && deficitFor(k) < 0 ? kcalPerKgGain() : kcalPerKg()});
 
   var shortest = null;
   for(var span = avail; span >= CAL_MIN_SPAN; span -= 7){
@@ -2480,8 +2499,9 @@ function calWindow(arr, ledger, from, last){
 var WATER_MORNINGS = 3, CAL_BREAK_DAYS = 3;
 function waterMorning(d){
   for(var i = 1; i <= WATER_MORNINGS; i++) if(calOffDay(shift(d, -i))) return true;
-  /* the bulk's first fortnight: glycogen and its water going back in */
-  var bd = bulkDay(d);
+  /* the fortnight after eating reaches maintenance: glycogen and its water
+     going back in */
+  var bd = bulkRefillDay(d);
   return bd > 0 && bd <= BULK_REFILL_DAYS;
 }
 /* A day measured burn takes as breaking even: maintenance, not fully logged,
@@ -3041,7 +3061,8 @@ function paintPane(pane, d, sp, instant){
   var frac   = target>0 ? e.k/target : 0;
   var np     = b.np;
   var mt     = macroTargets(target, ptFor(d), ftFor(d));
-  var rs     = ringState(target, e.k, b.total, b.deficit < 0 || (bulking(d) && !planWindowFor(d)));
+  var bulkRing = b.deficit < 0 || (b.deficit === 0 && bulking(d) && !planWindowFor(d));
+  var rs     = ringState(target, e.k, b.total, bulkRing);
   var ringEl = pane.querySelector(".js-ring");
   if(ringEl) ringEl.setAttribute("stroke", rs.stroke);
 
@@ -3149,7 +3170,7 @@ function paintPane(pane, d, sp, instant){
   /* Only ONE number is allowed to be loud per screen, and the ring owns it.
      This line used to bold all three figures, so the eye had nowhere to land. */
   var bl = pane.querySelector(".js-burnline");
-  if(bl) bl.innerHTML = 'Burn '+Math.round(b.total)+(b.deficit < 0 || (bulking(d) && !planWindowFor(d))
+  if(bl) bl.innerHTML = 'Burn '+Math.round(b.total)+(bulkRing
       ? ' + surplus '+Math.round(Math.max(0, -b.deficit)) : ' \u2212 deficit '+Math.round(b.deficit))+
     ' = eat <b>'+Math.round(target)+'</b> kcal'+
     (target<1500?' <span class="pill o">low day</span>':'')+
@@ -3268,10 +3289,13 @@ function deficitWhy(d){
   if(win) return "Maintenance window" + (win.label ? " ("+esc(win.label)+")" : "") + ".";
   if(bulking(d)){
     var sNow = surplusFor(d), full = bulkFull(), wkN = bulkRampWeeks();
+    var wkTxt = " (week "+(Math.floor(bulkDay(d)/7)+1)+" of "+(wkN+1)+")";
+    if(sNow < 0)
+      return "Easing out of the cut: a deficit of "+(-sNow)+" today, maintenance from "+
+        fmtShortMid(bulkRefillStart())+", then up to a surplus of "+full+" by "+fmtShortMid(bulkRampEnd())+wkTxt+".";
     return sNow < full
-      ? "Bulk: surplus "+sNow+" today, ramping to "+full+" by "+fmtShortMid(bulkRampEnd())+
-        " (week "+(Math.floor(bulkDay(d)/7)+1)+" of "+(wkN+1)+")."+
-        (sNow === 0 ? " The first week is maintenance, while glycogen refills." : "")
+      ? "Bulk: surplus "+sNow+" today, ramping to "+full+" by "+fmtShortMid(bulkRampEnd())+wkTxt+"."+
+        (sNow === 0 ? " Maintenance this week, while glycogen refills." : "")
       : "Bulk: surplus "+full+".";
   }
   var gm = goalMaint(d);
@@ -3611,7 +3635,7 @@ function brandLine(){
   return '<div class="brandline">'+
     (src ? '<img class="mark" src="'+src+'" alt="" aria-hidden="true">' : '')+
     '<span class="word">Hiillos</span>'+
-    (isBulk() ? '<span class="mode">Ahjo</span>' : '')+
+    (isBulk() && (!bulkStart() || bulking(today)) ? '<span class="mode">Ahjo</span>' : '')+
   '</div>';
 }
 /* AHJO, the forge. While bulking the app wears steel instead of fire (see
@@ -3622,7 +3646,7 @@ function brandLine(){
 var FORGE_ICON = "data:image/png;base64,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";
 var _icons = null;
 function applyMode(){
-  var f = isBulk(), de = document.documentElement;
+  var f = isBulk() && (!bulkStart() || bulking(today)), de = document.documentElement;
   if(de && de.classList) de.classList.toggle("forge", f);
   var meta = document.querySelector('meta[name="theme-color"]');
   if(meta && meta.setAttribute) meta.setAttribute("content", f ? "#07090C" : "#0A0908");
@@ -4007,6 +4031,8 @@ function viewFoods(){
       (cur===today?"today":"the selected day")+'.</p>'+
     '<div class="card"><div style="padding:12px">'+
       '<input type="text" id="fq" placeholder="Search" oninput="renderFoodList()"></div></div>'+
+    '<div class="sectionhead" style="margin-top:6px"><h2 class="t-section">Your foods</h2>'+
+      '<a data-press onclick="toggleArrange()">'+(arranging ? 'Done' : 'Arrange')+'</a></div>'+
     '<div id="foodlist"></div>'+
     '<div id="recentlist"></div>'+
     '<h2 class="t-section" style="margin:26px 0 8px 4px">Add a food</h2><div class="card"><div style="padding:12px">'+
@@ -4016,11 +4042,36 @@ function viewFoods(){
       '<div class="note" style="padding:10px 2px 0">Don\'t know the macros? Ask me in chat and I\'ll look them up.</div>'+
     '</div></div><div style="height:20px"></div>';
 }
+/* Arrange: the library in the order you want it, moved a step at a time.
+   Search is set aside while arranging, so a step always means the next food
+   in the whole list, not the next one that happens to match. */
+var arranging = false;
+function toggleArrange(){ arranging = !arranging; render(); }
+function moveFood(id, dir){
+  var i = -1;
+  S.foods.forEach(function(f, j){ if(f.id === id) i = j; });
+  var j = i + dir;
+  if(i < 0 || j < 0 || j >= S.foods.length) return;
+  var x = S.foods[i]; S.foods[i] = S.foods[j]; S.foods[j] = x;
+  save(); renderFoodList();
+}
 function renderFoodList(){
-  var q = (el("fq") && el("fq").value || "").toLowerCase();
+  var q = arranging ? "" : (el("fq") && el("fq").value || "").toLowerCase();
   var list = S.foods.filter(function(f){ return !q || f.n.toLowerCase().indexOf(q)>-1; });
   var h = '<div class="card">';
   if(!list.length) h += '<div class="empty">No matches.</div>';
+  if(arranging){
+    list.forEach(function(f, i){
+      h += '<div class="row"><div class="grow"><div class="ttl t-body">'+esc(f.n)+'</div>'+
+        '<div class="sub2 t-foot">'+Math.round(f.k)+' kcal</div></div>'+
+        '<button class="add" aria-label="Move up"'+(i === 0 ? ' disabled style="opacity:.3"' : '')+
+          ' onclick="moveFood(\''+f.id+'\',-1)">\u2191</button>'+
+        '<button class="add" aria-label="Move down"'+(i === list.length - 1 ? ' disabled style="opacity:.3"' : '')+
+          ' onclick="moveFood(\''+f.id+'\',1)">\u2193</button></div>';
+    });
+    var ca = el("foodlist"); if(ca) ca.innerHTML = h + '</div>';
+    return;
+  }
   list.forEach(function(f){
     h += '<div class="row ctl" data-press>'+
       '<div class="grow" style="cursor:pointer" onclick="addFromLib(\''+f.id+'\')">'+
@@ -4076,7 +4127,8 @@ function renderRecents(){
 }
 function keepRecent(i){
   var f = _recent[i]; if(!f) return;
-  S.foods.push({id:uid(), n:f.n, u:"", k:f.k, p:f.p, c:f.c, f:f.f});
+  unGone(f.n);
+  S.foods.push({id:uid(), n:f.n, u:"", k:f.k, p:f.p, c:f.c, f:f.f, t:Date.now()});
   save(); renderFoodList(); renderRecents();
   toast(f.n+" saved to your library");
 }
@@ -4180,7 +4232,7 @@ function viewTrends(){
      fat-free mass, a body-fat target IS a weight, and it moves if your lean
      mass does. */
   /* a cut's endpoint; a bulk has its own forecast in the plan card */
-  if(!isBulk()){
+  if(!bulking(today)){
   var lean = +P.leanMass > 0 ? +P.leanMass : null;
   var band = Math.max(0, pnum(P.leanMassBand, 0));
   h += '<h2 class="t-section" style="margin:26px 0 8px 4px">Where this ends</h2><div class="card">'+
@@ -4534,7 +4586,7 @@ function adviceCard(J, P){
        toward, so this card must not hand out an adjustment. */
     var gm = !win && goalMaint(today), bulkWeek0 = !win && bulking(today);
     var why = win ? "for "+esc(win.label || "this pause")
-            : gm ? "to hold "+n1(gm.hold)+" kg" : bulkWeek0 ? "for the first week of your bulk" : "for this pause";
+            : gm ? "to hold "+n1(gm.hold)+" kg" : bulkWeek0 ? "at the start of your bulk" : "for this pause";
     msg = (rate >= tr.low && rate <= tr.high)
       ? "You are eating at maintenance "+why+", so a flat scale is the plan "+
         "working, not stalling."+
@@ -4678,25 +4730,32 @@ function bulkPlanSection(){
   function ffmi(wt){ return lb && hM > 1.2 ? leanAtWeight(lb.at0, wt) / (hM*hM) : null; }
   /* weight on a given day: today's, plus each day's surplus at what a gained
      kilo is worth (a window's days at maintenance, an extra burn netted off) */
+  function dayGain(k){
+    if(planWindowFor(k)) return 0;
+    var net = surplusFor(k) - ex;                 // a ramp's deficit weeks lose, at a cut kilo's worth
+    return net / (net < 0 ? kcalPerKg() : Eg);
+  }
   function weightOn(end){
     var wt = w;
-    for(var k = shift(today, 1); k <= end; k = shift(k, 1))
-      if(!planWindowFor(k)) wt += Math.max(0, surplusFor(k) - ex) / Eg;
+    for(var k = shift(today, 1); k <= end; k = shift(k, 1)) wt += dayGain(k);
     return wt;
   }
   h += '<div style="padding:14px 16px">'+
     '<div class="t-head" style="margin-bottom:4px">'+
-      (win ? 'Maintenance \u00b7 '+esc(win.label||"paused") : ramping ? 'Bulk \u00b7 ramping up' : 'Bulk')+'</div>'+
+      (win ? 'Maintenance \u00b7 '+esc(win.label||"paused") : sNow < 0 ? 'Bulk \u00b7 easing out of the cut'
+        : ramping ? 'Bulk \u00b7 ramping up' : 'Bulk')+'</div>'+
     '<div class="t-sub" style="color:var(--label2);line-height:1.5">'+
       (win ? 'Surplus off until '+fmtShortMid(win.to)+'. A break is part of the plan here too.'
+           : sNow < 0 ? 'Easing out of the cut: a deficit of <b>'+(-sNow)+'</b> today, maintenance from '+
+             fmtShortMid(bulkRefillStart())+', then up to a surplus of '+full+' by '+fmtShortMid(bulkRampEnd())+'.'
            : 'Surplus <b>'+sNow+'</b> today'+(ramping ? ', ramping to '+full+' by '+fmtShortMid(bulkRampEnd())+
              ' (week '+(Math.floor(bd/7)+1)+' of '+(bulkRampWeeks()+1)+')' : '')+'.')+
       ' At the full surplus you should gain about <b>'+n1(gainFull)+' kg a week</b>, '+
       Math.round(bulkLeanShare()*100)+'% of it muscle by the plan\u2019s estimate'+
       (Math.abs(ex) >= 10 ? ', after the '+Math.round(Math.abs(ex))+' kcal your measured burn runs '+
         (ex > 0 ? 'above' : 'below')+' the model' : '')+'.'+
-      (bd < BULK_REFILL_DAYS ? ' The first two weeks refill glycogen and its water, so expect the scale '+
-        'to jump 1 to 2 kg that isn\u2019t fat.' : '')+
+      (bulkRefillDay(today) < BULK_REFILL_DAYS ? ' The first two weeks at maintenance refill glycogen and its '+
+        'water, so expect the scale to jump 1 to 2 kg that isn\u2019t fat.' : '')+
       ' Trend weight '+nw(w)+' kg'+(bf !== null ? ', about '+pct1(bf)+' body fat' : '')+
       (ffmi(w) ? ', FFMI '+n1(ffmi(w)) : '')+'.'+
     '</div></div>';
@@ -4711,7 +4770,7 @@ function bulkPlanSection(){
   var lim = Math.max(10, Math.min(30, pnum(S.plan.bulk.bfLimit, 18))), hit = null, wt2 = w;
   if(bf !== null && bf < lim && gainFull > 0)
     for(var i = 1, k2 = shift(today, 1); i <= 540; i++, k2 = shift(k2, 1)){
-      if(!planWindowFor(k2)) wt2 += Math.max(0, surplusFor(k2) - ex) / Eg;
+      wt2 += dayGain(k2);
       if(bfPct(wt2) >= lim){ hit = k2; break; }
     }
   h += '<div class="note" style="border-top:.5px solid var(--sep)">'+
@@ -4758,12 +4817,20 @@ function ffmiSection(){
         '% of each kilo gained since the bulk began' : '')+'.</div></div>';
 }
 function planSection(){
-  if(isBulk()) return bulkPlanSection();
+  /* a bulk set to start later leaves the cut card as it is, with a line on top */
+  if(isBulk() && (!bulkStart() || bulking(today))) return bulkPlanSection();
   var f = planForecast(), tw = dryWeightAt(today), ex = measuredExtra(), wetNote = dryWeightNote(today);
   var cur_b = planBandFor(tw), win = planWindowFor(today), gm = !win && goalMaint(today);
   var exKcal = Math.abs(Math.round(ex/5)*5), exShown = exKcal >= 10;
   var h = '<div class="sectionhead"><h2 class="t-section">The plan</h2>'+
           '<a data-press onclick="nav(\'setup\')">edit</a></div><div class="card">';
+  if(isBulk() && bulkStart() && today < bulkStart()){
+    var r0 = rampValue(0);
+    h += '<div class="note" style="border-bottom:.5px solid var(--sep)">Bulk starts <b>'+
+      fmtShortMid(bulkStart())+'</b>: '+(r0 < 0 ? 'easing out of the cut from a deficit of '+(-r0)
+        : r0 === 0 ? 'maintenance first' : 'a surplus of '+r0)+', then up to a surplus of '+bulkFull()+
+      ' by '+fmtShortMid(bulkRampEnd())+'. Until then this cut runs as it is.</div>';
+  }
 
   if(gm){
     h += '<div style="padding:14px 16px">'+
@@ -5672,8 +5739,10 @@ function bulkEditor(){
   return '<div class="card">'+
     numRow("Surplus","kcal a day over your burn, once the ramp is done", B.surplus,
       "setBulk('surplus',this.value)", "25", "kcal")+
-    numRow("Ramp","weeks to build up to it; the first is at maintenance", B.rampWeeks,
+    numRow("Ramp","weeks to build up to it, a step each week", B.rampWeeks,
       "setBulk('rampWeeks',this.value)", "1", "wk")+
+    numRow("Start from a deficit of","eases out of a cut: 0 starts the ramp at maintenance",
+      B.fromDeficit || 0, "setBulk('fromDeficit',this.value)", "25", "kcal")+
     '<label class="row"><div class="grow"><div class="ttl t-body">Started</div>'+
       '<div class="sub2 t-foot">the ramp and the glycogen allowance count from here</div></div>'+
       '<input type="date" style="flex:0 0 auto;width:auto;max-width:170px" value="'+(B.start || today)+
@@ -5689,7 +5758,7 @@ function bulkEditor(){
 /* Switching to a bulk starts it today, unless it's the same bulk switched
    back on within a week, which keeps its ramp where it was. */
 function setGoal(m){
-  if(!S.plan.bulk) S.plan.bulk = {surplus:250, rampWeeks:3, start:null, leanShare:0.5, bfLimit:18};
+  if(!S.plan.bulk) S.plan.bulk = {surplus:250, rampWeeks:3, start:null, leanShare:0.5, bfLimit:18, fromDeficit:0};
   var B = S.plan.bulk;
   S.plan.goal = m === "bulk" ? "bulk" : "cut";
   if(S.plan.goal === "bulk" && !(B.start && dayDiff(today, B.start) >= 0 && dayDiff(today, B.start) <= 7))
@@ -5705,6 +5774,7 @@ function setBulk(k, v){
   else if(k === "surplus") B.surplus = Math.max(0, Math.min(BULK_MAX, n));
   else if(k === "rampWeeks") B.rampWeeks = Math.max(0, Math.min(12, Math.round(n)));
   else if(k === "bfLimit") B.bfLimit = Math.max(10, Math.min(30, n));
+  else if(k === "fromDeficit") B.fromDeficit = Math.max(0, Math.min(BULK_MAX, n));
   S.pm = Date.now(); invalidateCal(); save();
 }
 function setBulkStart(v){
@@ -5926,7 +5996,7 @@ function addFoods(){
   var t = el("newfood"); if(!t) return;
   var items = parseBlock(t.value);
   if(!items.length){ toast("Use  Name | kcal | P | C | F"); return; }
-  items.forEach(function(i){ S.foods.push({id:uid(), n:i.n, u:"", k:i.k, p:i.p, c:i.c, f:i.f}); });
+  items.forEach(function(i){ unGone(i.n); S.foods.push({id:uid(), n:i.n, u:"", k:i.k, p:i.p, c:i.c, f:i.f, t:Date.now()}); });
   save(); t.value=""; renderFoodList(); renderRecents();
   toast("Saved "+items.length+" to library");
 }
@@ -5940,7 +6010,22 @@ function addFromLib(id){
   save(); haptic(8); toast(f.n+" added");
   if(view === "today") refreshEntries();
 }
-function rmFood(id){ S.foods = S.foods.filter(function(q){ return q.id!==id; }); save(); renderFoodList(); renderRecents(); }
+/* DELETING SOMETHING SYNCED. Sync merges the remote library into yours by
+   name before every push, so a deleted food (a saved meal most visibly) was
+   back the moment the app synced: the remote still had it. A delete now
+   leaves a dated marker in S.foodGone that travels with the data. Anything
+   by that name older than the marker is dropped on every device; saving one
+   again later is newer than the marker, so it stays. */
+function foodGone(){ return S.foodGone || (S.foodGone = {}); }
+function goneFor(f){ var t = foodGone()[normName(f && f.n)]; return !!t && t >= (+f.t || 0); }
+function unGone(name){ if(S.foodGone) delete S.foodGone[normName(name)]; }
+function rmFood(id){
+  var f = S.foods.filter(function(q){ return q.id === id; })[0];
+  if(f) foodGone()[normName(f.n)] = Date.now();
+  S.foods = S.foods.filter(function(q){ return q.id!==id; });
+  save(); renderFoodList(); renderRecents();
+  if(f) toast(f.n+" deleted");
+}
 
 /* MEALS. Your breakfast is the same six lines most mornings, pasted in from a
    chat every day. A meal is a library food that carries several lines and adds
@@ -6028,8 +6113,9 @@ function saveMeal(name, lines, tod){
   });
   var t = items.reduce(function(a,i){ a.k+=i.k; a.p+=i.p; a.c+=i.c; a.f+=i.f; return a; }, {k:0,p:0,c:0,f:0});
   S.foods = S.foods.filter(function(f){ return !(isMeal(f) && normName(f.n) === normName(name)); });
+  unGone(name);
   S.foods.push({id:uid(), n:name, u:items.length+" items", k:Math.round(t.k), p:n1(t.p), c:n1(t.c),
-                f:n1(t.f), items:items, tod:tod});
+                f:n1(t.f), items:items, tod:tod, t:Date.now()});
   save(); render();
   toast(name+" saved \u00b7 one tap on Today adds it");
 }
@@ -6043,6 +6129,7 @@ function foodCopy(f, id){
       return {n:String(i.n), k:+i.k||0, p:+i.p||0, c:+i.c||0, f:+i.f||0};
     });
   if(typeof f.tod === "number") o.tod = f.tod;
+  if(+f.t > 0) o.t = +f.t;                  // when it was saved, against delete markers
   return o;
 }
 
@@ -6342,10 +6429,20 @@ function mergeRemote(inc){
   pulled.waist   = byDate(S.waist,   "cm", inc.waist);
   if(pulled.weights || pulled.waist){ changed = true; invalidateMA(); }
 
+  /* delete markers first: take the newer of each, then drop what they cover */
+  var gone = foodGone();
+  Object.keys(inc.foodGone || {}).forEach(function(k){
+    var tt = +inc.foodGone[k] || 0;
+    if(tt > (+gone[k] || 0)){ gone[k] = tt; changed = true; }
+  });
+  var nBefore = S.foods.length;
+  S.foods = S.foods.filter(function(f){ return !goneFor(f); });
+  if(S.foods.length !== nBefore) changed = true;
+
   var haveF = {}; S.foods.forEach(function(f){ haveF[normName(f.n)] = 1; });
   (inc.foods || []).forEach(function(f){
     var key = normName(f && f.n);
-    if(f && key && !haveF[key]){
+    if(f && key && !haveF[key] && !goneFor(f)){
       S.foods.push(foodCopy(f, f.id||uid()));
       haveF[key] = 1; pulled.foods++; changed = true;
     }
@@ -6389,7 +6486,7 @@ function mergeData(inc){
   var haveF = {}; S.foods.forEach(function(f){ haveF[String(f.n).toLowerCase()]=1; });
   (inc.foods || []).forEach(function(f){
     var key = String(f.n||"").toLowerCase();
-    if(f && key && !haveF[key]){ S.foods.push(foodCopy(f, uid()));
+    if(f && key && !haveF[key]){ unGone(f.n); S.foods.push(foodCopy(f, uid()));   // an import is a deliberate restore
       haveF[key]=1; added.foods++; }
   });
   return {added:added, kept:kept};
