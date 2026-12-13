@@ -2777,8 +2777,58 @@ function weeklyRate(){
    over every weigh-in, against the deficit in force today — the pause band
    while on maintenance. */
 function judged(){
+  if(bulking(today) && !planWindowFor(today)) return bulkJudge();
   var wr = weeklyRate();
   return wr ? {rate:wr.rate, tr:targetRate(), kind:"week", week:wr} : null;
+}
+/* JUDGING A BULK. A lean surplus moves the scale about a quarter of a kilo a
+   week, and the week-against-week comparison above carries about 0.27 kg/week
+   of noise on its own: as big as the signal, so its verdict could swing from
+   "add 200" to "take 200 off" on water alone. A bulk is judged instead on a
+   straight line through every weigh-in of the last four weeks, which on a
+   real year of mornings carries about 0.1 kg/week. It starts only once the
+   glycogen refill is over, so the refill's 1-2 kg can't pass for a fast gain,
+   and again after any change to the surplus, so a change is judged on its
+   own weeks. Under three weeks of mornings there is no verdict at all, and
+   the app says when the first one comes. */
+var BULK_JUDGE_DAYS = 28, BULK_JUDGE_MIN = 21;
+function bulkJudgeFrom(){
+  var s = shift(bulkRefillStart(), BULK_REFILL_DAYS + 1), c = S.plan.bulk && S.plan.bulk.changed;
+  if(c && shift(c, 1) > s) s = shift(c, 1);
+  return s;
+}
+function bulkJudge(){
+  var start = bulkJudgeFrom(), lo = shift(today, -(BULK_JUDGE_DAYS - 1));
+  var from = start > lo ? start : lo;
+  var pts = sortedWeights().filter(function(p){ return p.d >= from && p.d <= today; });
+  var n = pts.length, span = n > 1 ? dayDiff(pts[n-1].d, pts[0].d) : 0;
+  var J = {kind:"bulk", tr:targetRate(), start:start, ready:shift(start, BULK_JUDGE_MIN - 1),
+           points:n, rate:null};
+  if(span < BULK_JUDGE_MIN - 1 || n < 12){ J.early = true; return J; }
+  var t0 = pts[0].d, mx = 0, my = 0, sxx = 0, sxy = 0, ss = 0;
+  pts.forEach(function(p){ mx += dayDiff(p.d, t0); my += +p.w; });
+  mx /= n; my /= n;
+  pts.forEach(function(p){ var x = dayDiff(p.d, t0) - mx; sxx += x*x; sxy += x*(+p.w - my); });
+  var b = sxy / sxx;
+  pts.forEach(function(p){ var r = +p.w - (my + b*(dayDiff(p.d, t0) - mx)); ss += r*r; });
+  var se = Math.sqrt(ss / (n - 2) / sxx) * 7;
+  /* what the plan asked for over those same days, so a ramp step or a
+     window inside the four weeks is expected rather than called a miss */
+  var sum = 0, k = 0;
+  for(var q = t0; q <= pts[n-1].d; q = shift(q, 1)){ sum += deficitFor(q); k++; }
+  var def = sum / k, ex = def !== 0 ? measuredExtra() : 0;
+  var gain = -(def + ex) * 7 / kcalPerKgGain();
+  var tol = Math.max(0.1, Math.min(0.8, +S.profile.rateTol || 0.35));
+  /* never narrower than the line's own uncertainty: early on, with three
+     weeks of mornings, that is what keeps a wobble from becoming advice */
+  var wid = Math.max(gain * tol, 0.15, 1.5 * se);
+  J.tr = gain > 0.02
+    ? {mid:-gain, low:-(gain + wid), high:-(gain - wid), deficit:def, extra:ex, hold:false,
+       bulk:true, gain:gain, refill:false}
+    : {mid:0, low:-0.45, high:0.30, deficit:def, hold:true};
+  J.rate = -b * 7; J.se = se; J.from = t0; J.to = pts[n-1].d; J.span = span;
+  J.line = {a:my - b*mx, b:b};
+  return J;
 }
 function dayDiff(a,b){
   var pa=a.split("-"), pb=b.split("-");
@@ -3042,11 +3092,17 @@ var RING_C = 2*Math.PI*((104-11)/2);
    deficit, in amber; red is kept for eating past the burn itself, the one
    thing that is actually a surplus. On a maintenance day the target IS the
    burn, so past it is red straight away, which is right. */
+var BULK_RING_BAND = 150;
 function ringState(target, eaten, burnTotal, bulk){
   /* On a bulk the target is above the burn, so "past the burn" means nothing:
      what matters is getting the food in, and past the target only adds fat. */
   if(bulk){
-    if(eaten <= target) return {zone:"left", num:target - eaten, label:"to eat", stroke:"var(--blue)"};
+    /* A bulk target is a middle, not a line: 100 either side is the same day
+       to the scale, so inside the band the ring goes green rather than
+       turning amber at the first bite past it. */
+    if(eaten < target - BULK_RING_BAND) return {zone:"left", num:target - eaten, label:"to eat", stroke:"var(--blue)"};
+    if(eaten <= target) return {zone:"on", num:target - eaten, label:"to eat", stroke:"var(--good)"};
+    if(eaten <= target + BULK_RING_BAND) return {zone:"on", num:eaten - target, label:"over, fine", stroke:"var(--good)"};
     return {zone:"past", num:eaten - target, label:"past target", stroke:"var(--warn)"};
   }
   if(eaten <= target) return {zone:"left", num:target - eaten, label:"left", stroke:"var(--blue)"};
@@ -3179,7 +3235,7 @@ function paintPane(pane, d, sp, instant){
         Math.round(rs.num)+' under your burn: a smaller deficit, not a surplus.</div>' : '')+
     (rs.zone === "past"
       ? '<div style="margin-top:4px">'+Math.round(rs.num)+' past today\u2019s target. One day '+
-        'doesn\u2019t matter: the weekly gain rate on Trend is what counts.</div>' : '')+
+        'doesn\u2019t matter: the four-week gain rate on Trend is what counts.</div>' : '')+
     '<div class="t-cap" style="color:var(--label3);margin-top:3px">'+deficitWhy(d)+
       (partialDay(d) ? ' Not fully logged: left out of measured burn and adherence.' : '')+'</div>';
 
@@ -3230,7 +3286,7 @@ function paintPane(pane, d, sp, instant){
     mk.style.display = (mxOk || ptOk) ? "" : "none";
     mxb.style.display = mxOk ? "" : "none";
     ptb.style.display = ptOk ? "" : "none";
-    mxb.textContent = mxOn ? "✓ Maintenance day" : "Not a deficit day";
+    mxb.textContent = mxOn ? "✓ Maintenance day" : bulking(d) ? "Not a surplus day" : "Not a deficit day";
     ptb.textContent = ptOn ? "✓ Not fully logged" : "Not fully logged";
     mxb.classList.toggle("on", mxOn); ptb.classList.toggle("on", ptOn);
     mxb.setAttribute("aria-pressed", mxOn ? "true" : "false");
@@ -3256,8 +3312,8 @@ function paintPane(pane, d, sp, instant){
       var bonus = b.tefEarned - b.tefRate * e.k;
       ac.innerHTML = (isLive ? 'Actually burned so far, on the food you\u2019ve logged: <b>'
                              : 'Actually burned, on the food logged that day: <b>')+
-        Math.round(b.actual)+'</b> kcal \u2014 real deficit <b>'+
-        Math.round(b.actual - e.k)+'</b>.'+
+        Math.round(b.actual)+'</b> kcal \u2014 real '+(e.k > b.actual ? 'surplus' : 'deficit')+' <b>'+
+        Math.round(Math.abs(b.actual - e.k))+'</b>.'+
         (bonus > 20 ? (isLive ? ' Your macros are running' : ' The day\u2019s macros ran')+
           ' higher-protein than the target assumes, '+(isLive ? 'which is earning you' : 'which earned')+
           ' about '+Math.round(bonus)+' kcal of extra digestion cost.' :
@@ -4210,7 +4266,8 @@ function viewTrends(){
       '<div class="t-huge">'+nw(last.avg)+'</div>'+
       '<div class="t-foot" style="color:var(--label2);margin-top:4px">kg · 7-day average</div>'+
       rateHead(J, last.avg)+
-      '</div>'+rangeSeg(span)+chartSVG(ma, span)+maintLegend(span, !rateLegend(J))+rateLegend(J)+'</div>';
+      '</div>'+rangeSeg(span)+chartSVG(ma, span, J)+phaseLegend(span, !maintLegend(span) && !rateLegend(J))+
+      maintLegend(span, !rateLegend(J))+rateLegend(J)+'</div>';
     if(J) h += adviceCard(J,P);
   }
   /* The waist comes straight after the scale, on the same dates, because the
@@ -4292,10 +4349,12 @@ function calibrationSection(){
   var toggle = '<div style="margin-top:11px"><button class="btn '+(on?'danger':'sec')+' ctl" data-press '+
     'onclick="toggleCal()">'+(on?'Take it out of my targets':'Put it in my targets')+'</button></div>';
   var fixedText = fx === null ? '' :
-    (on ? 'Your '+sgn(fx)+' is in your targets, so you eat it: the deficit is the one the plan says, '+
-          'and the forecast runs at the plan\u2019s own pace.'
-        : 'Your targets still come from the model, so each diet day runs about '+Math.abs(fx)+' '+
-          (fx >= 0 ? 'deeper' : 'shallower')+' than the plan says, and <b>the plan\u2019s forecast counts '+
+    (on ? 'Your '+sgn(fx)+' is in your targets, so you eat it: the '+(bulking(today) ? 'surplus' : 'deficit')+
+          ' is the one the plan says, and the forecast runs at the plan\u2019s own pace.'
+        : 'Your targets still come from the model, so each '+(bulking(today)
+          ? 'day\u2019s surplus runs about '+Math.abs(fx)+' '+(fx >= 0 ? 'smaller' : 'bigger')
+          : 'diet day runs about '+Math.abs(fx)+' '+(fx >= 0 ? 'deeper' : 'shallower'))+
+          ' than the plan says, and <b>the plan\u2019s forecast counts '+
           'your '+sgn(fx)+'</b>. Or put it in your targets instead.');
   if(!c){
     return h + '<div class="empty">Needs about four weeks of regular weigh-ins with food logged '+
@@ -4393,7 +4452,9 @@ function calibrationSection(){
           'diet '+(c.wet===1?'is':'are')+' left out, while the scale was still carrying '+
           'the water. ' : '')+
         (c.off ? c.off+' maintenance, untracked or not-fully-logged day'+(c.off===1?' is':'s are')+
-          ' left out, so the loss is shared over the '+c.dietDays+' days you were actually dieting. '+
+          ' left out, so the '+(bulking(today) ? 'weight change is shared over the '+c.dietDays+
+            ' days you were actually on the plan. ' : 'loss is shared over the '+c.dietDays+
+            ' days you were actually dieting. ')+
           (c.breaks ? 'Across '+(c.breaks === 1 ? 'the break' : 'the '+c.breaks+' breaks')+' of '+
             CAL_BREAK_DAYS+' or more days you didn\u2019t log, whatever the scale did is left out too, so '+
             'a trip you lost or gained on can\u2019t move this; shorter or logged ones are taken as '+
@@ -4405,11 +4466,13 @@ function calibrationSection(){
         : (Math.abs(off) < 4 ? 'That’s close enough that the model is doing its job'+
           (on || exAbs < 10 ? '. ' : ', but '+exAbs+' a day still adds up over a phase. ') : '')+
         (on
-          ? 'It is in your targets (×'+n2(c.clamped)+'), so you eat it: the deficit is the one '+
-            'the plan says, and the forecast runs at the plan’s own pace.'
+          ? 'It is in your targets (×'+n2(c.clamped)+'), so you eat it: the '+
+            (bulking(today) ? 'surplus' : 'deficit')+' is the one the plan says, and the forecast runs at the plan’s own pace.'
           : exAbs < 10 ? 'The difference is too small to move the forecast.'
-          : 'Your targets still come from the model, so each diet day runs about '+exAbs+' '+
-            (ex > 0 ? 'deeper' : 'shallower')+' than the plan says, and <b>the plan’s forecast '+
+          : 'Your targets still come from the model, so each '+(bulking(today)
+            ? 'day’s surplus runs about '+exAbs+' '+(ex > 0 ? 'smaller' : 'bigger')
+            : 'diet day runs about '+exAbs+' '+(ex > 0 ? 'deeper' : 'shallower'))+
+            ' than the plan says, and <b>the plan’s forecast '+
             'counts it</b>. Or put it in your targets instead: they '+(ex > 0 ? 'go up' : 'come down')+
             ' by about '+exAbs+', and the plan runs at its own pace.'))+
         '<br><br>Over '+c.span+' days the scale\u2019s noise and the energy in a kilo of you, '+
@@ -4463,7 +4526,17 @@ function waistSection(wr, span){
   /* Judged at the precision it is printed at. 92.0 to 92.3 subtracts to
      0.2999…, so the card showed "+0.3 cm" and then called it flat. */
   var d = n1(wt.delta), P = S.profile;
-  var pill = d <= -0.3 ? '<span class="pill g">'+n1(d)+' cm</span>'
+  /* On a bulk the tape is the fat gauge: muscle goes on mostly elsewhere, so
+     a waist creeping up about a centimetre a month or less is a lean bulk,
+     and only a faster climb is worth acting on. Too few days to put a
+     monthly pace on it, and it takes a whole centimetre to say so. */
+  var winB = planWindowFor(today), onBulk = bulking(today) && !winB;
+  var perMonth = wt.days ? wt.delta / wt.days * 30 : 0;
+  var bulkFast = onBulk && (wt.days >= 14 ? perMonth > 1.05 && d >= 0.3 : d >= 1);
+  var pill = onBulk
+    ? (bulkFast ? '<span class="pill o">+'+n1(d)+' cm</span>'
+       : '<span class="pill g">'+(d>0?"+":"")+n1(d)+' cm'+(Math.abs(d) < 0.3 ? ' · flat' : '')+'</span>')
+    : d <= -0.3 ? '<span class="pill g">'+n1(d)+' cm</span>'
            : d >= 0.3  ? '<span class="pill r">+'+n1(d)+' cm</span>'
            : '<span class="pill o">'+(d>0?"+":"")+n1(d)+' cm · flat</span>';
 
@@ -4478,7 +4551,20 @@ function waistSection(wr, span){
      no rate yet, or a pause all fell through to "holding steady", under a
      green -2 cm pill saying otherwise. And on a pause, where "on target"
      means a flat scale, a shrinking waist was called the two moving together. */
-  if(d >= 0.3){
+  if(onBulk){
+    var preBulk = wt.from.d < bulkStart();
+    msg = preBulk && d <= -0.3
+      ? "Waist is down over the last "+wt.days+" days, but that reaches back into your cut. From here a "+
+        "lean bulk should move it slowly if at all, up to about a centimetre a month, while the scale climbs."
+      : d <= -0.3
+      ? "Waist is coming down while you bulk: muscle going on while fat holds or still leaves. Nothing to change."
+      : bulkFast
+      ? "Waist is up "+n1(d)+" cm in "+wt.days+" days, faster than the centimetre a month or so a lean bulk "+
+        "usually costs. One reading can be off if you measured at a different spot or after a big meal, so "+
+        "re-measure on a normal morning. If it holds and the scale is also ahead of target, take about 100 kcal off."
+      : "Waist is barely moving while you bulk, which is what a lean bulk looks like: the gain is going on as "+
+        "glycogen, water and muscle rather than round the middle.";
+  } else if(d >= 0.3){
     msg = "Waist is up over "+wt.days+" days. One reading can be off if you measured at a "+
       "different spot or after a big meal, so re-measure tomorrow morning before reading anything into it.";
   } else if(tr.hold){
@@ -4557,7 +4643,48 @@ function ratePill(rate, trIn){
   if(rate > tr.high) return '<span class="pill o">'+t+' · faster than the '+n1(tr.mid)+why+'</span>';
   return '<span class="pill g">'+t+' · on target</span>';
 }
+function bulkAdvice(J){
+  var tr = J.tr, msg, foot = "";
+  if(J.early){
+    var rd = bulkRefillDay(today), changed = S.plan.bulk.changed && shift(S.plan.bulk.changed, 1) === J.start;
+    msg = (surplusFor(today) < 0 ? "You\u2019re easing out of the cut, so the scale is still settling. "
+         : changed ? "You changed the surplus on "+fmtShortMid(S.plan.bulk.changed)+", so the new figure gets "+
+           "its own weeks before anything is judged. "
+         : rd >= 0 && rd < BULK_REFILL_DAYS ? "Glycogen is refilling, and every gram of it holds about 3 g of "+
+           "water, so the scale can climb 1 to 2 kg over these two weeks. None of it is fat. " : "")+
+      "Nothing to change: eat the target, and the app judges the pace once it has three weeks of "+
+      "weigh-ins to go on. First read on <b>"+fmtShortMid(J.ready)+"</b>.";
+    foot = "Judged from "+fmtShortMid(J.start)+", on a straight line through every weigh-in over up to four weeks.";
+  } else if(tr.hold){
+    msg = "Your plan was at maintenance for most of these weeks, so a flat scale is the plan working. Nothing to change.";
+  } else {
+    var gain = -J.rate, raw = (tr.gain - gain) * kcalPerKgGain() / 7;
+    /* whole hundreds: a 25-kcal correction is finer than anyone can eat to */
+    var step = Math.max(100, Math.min(300, Math.round(Math.abs(raw) / 100) * 100));
+    var to = function(v){ return " Set the surplus in Setup to "+Math.max(0, bulkFull() + v)+
+      " and the app judges the new figure on its own four weeks."; };
+    if(J.rate >= tr.low && J.rate <= tr.high)
+      msg = "You\u2019re gaining "+n1(gain)+" kg a week over these weeks, the pace a lean bulk should run at, "+
+        "most of it muscle. Keep the food where it is and keep adding weight to the bar.";
+    else if(gain < 0)
+      msg = "Over these weeks the scale is still going down, "+n1(-gain)+" kg a week, so there\u2019s no "+
+        "surplus yet. Eat about "+step+" kcal a day more: a bigger rice portion, oil in the pan, whole milk."+to(step);
+    else if(J.rate > tr.high)
+      msg = "You\u2019re gaining "+n1(gain)+" kg a week, slower than the "+n1(tr.gain)+" your surplus implies. "+
+        "Eat about "+step+" kcal a day more; one more snack does it."+to(step);
+    else
+      msg = "You\u2019re gaining "+n1(gain)+" kg a week, faster than the "+n1(tr.gain)+" your surplus implies, "+
+        "and past about 0.5 kg a week the extra is mostly fat. Eat about "+step+" kcal a day less, from fat "+
+        "or sweets rather than protein."+to(-step);
+  }
+  return '<div class="card"><div style="padding:14px 16px">'+
+    '<div class="t-head" style="margin-bottom:5px">What to do</div>'+
+    '<div class="t-sub" style="color:var(--label2);line-height:1.5">'+msg+'</div>'+
+    '<div class="t-cap" style="color:var(--label3);margin-top:9px">'+(foot ||
+      'Based on a straight line through '+J.points+' weigh-ins over '+(J.span+1)+' days.')+'</div></div></div>';
+}
 function adviceCard(J, P){
+  if(J.kind === "bulk") return bulkAdvice(J);
   var tr = J.tr || targetRate(), wk = J.week || J;
   var rate = J.rate, mid = tr.mid;
   var adj = -(rate - mid) * kcalPerKg() / 7;
@@ -4955,6 +5082,21 @@ function planSection(){
    You have weeks of data and nothing was reading it back to you. This is the
    single most useful number on the page, because a model that's 5% off
    matters far less than a fortnight of quietly eating 250 over. */
+/* The first day of the phase you're in: the running bulk's start, or the day
+   after the last bulk ended. Null for a cut that never bulked. The cards
+   that grade "the last few weeks" start here, so a fresh bulk isn't graded
+   on the cut it replaced, nor a new cut on the bulk. */
+function phaseFrom(){
+  if(bulking(today)){
+    /* a start set back onto days that had already frozen a deficit grades
+       from the first day that actually asked for a bulk */
+    var st = bulkStart(), x;
+    for(var i = 0; i < 7 && st < today && (x = peek(st)) && +x.deficit > 0; i++) st = shift(st, 1);
+    return st;
+  }
+  var log = (S.plan && S.plan.bulkLog) || [];
+  return log.length ? shift(log[log.length-1].to, 1) : null;
+}
 function adherenceSection(){
   var n = 0, intake = 0, tgt = 0, prot = 0, protT = 0, defActual = 0, defPlanned = 0, over = 0, under = 0;
   var skipped = 0, logged = 0, rows = [], excused = 0, partials = 0, suspects = [];
@@ -4964,9 +5106,10 @@ function adherenceSection(){
      Four whole weeks also cancels the weekday pattern instead of half-counting
      it. Days that predate the recorded target are still skipped, so a longer
      window only bites once there is history to fill it. */
-  var ADHERE_DAYS = 28;
+  var ADHERE_DAYS = 28, pf = phaseFrom();
   for(var i=1;i<=ADHERE_DAYS;i++){
     var d = shift(today,-i), x = peek(d);
+    if(pf && d < pf) break;
     if(!x || !x.entries || !x.entries.length) continue;
     logged++;
     /* A day you deliberately ate at maintenance is not an adherence failure. */
@@ -4995,8 +5138,12 @@ function adherenceSection(){
       'improved since. Judging them against what it would ask <i>now</i> would '+
       'invent an overshoot that never happened. They rejoin as new days accumulate.'+
       '</div>' : '';
-  if(n < 3) return h + '<div class="empty">Log food on a few more days and this compares what '+
-    'you ate with what the app actually asked for on the day.</div>'+skipNote+'</div>';
+  if(n < 3) return h + '<div class="empty">'+(pf && dayDiff(today, pf) < ADHERE_DAYS
+      ? 'Log a few more days of the '+(bulking(today) ? 'bulk' : 'cut')+' and this compares what you ate '+
+        'with what the app asked for. Days before '+fmtShortMid(pf)+' belong to your '+
+        (bulking(today) ? 'cut' : 'bulk')+' and aren\u2019t graded here.'
+      : 'Log food on a few more days and this compares what '+
+    'you ate with what the app actually asked for on the day.')+'</div>'+skipNote+'</div>';
 
   /* Under about five days an average is worse than the days themselves: one
      heavy evening moves it enough to look like a habit. List them until
@@ -5015,6 +5162,8 @@ function adherenceSection(){
   }
 
   var dv = (intake - tgt)/n;
+  /* a bulk is graded as a bulk from its first day, its maintenance week too */
+  var bulkMode = defPlanned < 0 || bulking(today);
   var pill = Math.abs(dv) < 75 ? '<span class="pill g">within '+Math.round(Math.abs(dv))+' kcal/day</span>'
            : dv > 0 ? '<span class="pill o">'+Math.round(dv)+' kcal/day over target</span>'
                     : '<span class="pill o">'+Math.round(-dv)+' kcal/day under target</span>';
@@ -5022,11 +5171,11 @@ function adherenceSection(){
   if(Math.abs(dv) < 75)
     msg = "You are eating what the app asks for. That means when the scale disagrees with the "+
       "model, it's the model that's wrong \u2014 which is exactly the situation Measured burn below is for.";
-  else if(dv > 0 && defPlanned < 0)
+  else if(dv > 0 && bulkMode)
     msg = "Averaging "+Math.round(dv)+" kcal/day over target across "+n+" days is about "+
       n1(dv*n/kcalPerKgGain())+" kg more gain than planned, and past a lean surplus the extra is "+
       "mostly fat. Worth a look before it becomes the habit.";
-  else if(defPlanned < 0)
+  else if(bulkMode)
     msg = "You are averaging "+Math.round(-dv)+" kcal/day under target, which eats into the surplus: "+
       "about "+n1(-dv*n/kcalPerKgGain())+" kg less gained over these days. One more snack a day covers it.";
   else if(dv > 0)
@@ -5043,7 +5192,7 @@ function adherenceSection(){
     '<div class="kv"><span>Average target</span><span>'+Math.round(tgt/n)+' kcal</span></div>'+
     '<div class="kv"><span>Average protein</span><span>'+Math.round(prot/n)+' / '+
       Math.round(protT/n)+' g</span></div>'+
-    (defPlanned < 0
+    (bulkMode
       ? '<div class="kv"><span>Real surplus achieved</span><span>'+Math.round(-defActual/n)+
         ' vs '+Math.round(-defPlanned/n)+' planned</span></div>'
       : '<div class="kv"><span>Real deficit achieved</span><span>'+Math.round(defActual/n)+
@@ -5091,6 +5240,19 @@ function partialReview(days){
    point. */
 function rateLegend(J){
   if(!J) return "";
+  if(J.kind === "bulk"){
+    var cap = '<div class="t-cap" style="color:var(--label3);padding:2px 16px 14px;line-height:1.55">';
+    if(J.early) return cap + 'A bulk isn\u2019t judged week to week: a lean surplus moves the scale about '+
+      'a quarter of a kilo a week, and a week of water can hide or double that. From <b>'+
+      fmtShortMid(J.start)+'</b> a straight line through every morning on the scale does the judging, '+
+      'and after three weeks of them, on <b>'+fmtShortMid(J.ready)+'</b>, it\u2019s steady enough to act on.</div>';
+    var rise = J.line.b * J.span;
+    return cap + '<span style="color:var(--ember)">\u25ae</span> a straight line through all <b>'+J.points+
+      '</b> weigh-ins from <b>'+fmtShortMid(J.from)+'</b> to <b>'+fmtShortMid(J.to)+'</b> '+
+      (rise >= 0 ? 'rises ' : 'falls ')+'<b>'+nw(Math.abs(rise))+' kg</b>: the '+n1(Math.abs(J.rate))+
+      ' kg/week above, give or take '+n1(J.se)+'. Every morning pulls on it equally, so one heavy '+
+      'morning after a big night moves it a little, not the whole verdict.</div>';
+  }
   var wr = J.week || J;
   if(!wr || !wr.from) return "";
   var d = wr.from.avg - wr.to.avg;
@@ -5112,9 +5274,14 @@ function rateLegend(J){
    more of an 80 kg body than of a 95 kg one. */
 function rateHead(J, w){
   if(!J) return '<div class="note" style="padding:8px 0 0">Need a few more days for a reliable rate.</div>';
+  if(J.early) return '<div style="margin-top:10px"><span class="pill" style="background:var(--fill2);'+
+      'color:var(--label2)">bulk \u00b7 first read '+fmtShortMid(J.ready)+'</span></div>'+
+    '<div class="t-cap" style="color:var(--label3);margin-top:7px;line-height:1.45">'+
+      'judged on up to four weeks of weigh-ins, not one</div>';
   return '<div style="margin-top:10px">'+ratePill(J.rate, J.tr)+'</div>'+
     '<div class="t-cap" style="color:var(--label3);margin-top:7px;line-height:1.45">'+
-      (J.rate < 0 ? 'gaining ' : '')+pct1(Math.abs(J.rate) / w * 100)+' of body weight a week</div>';
+      (J.rate < 0 ? 'gaining ' : '')+pct1(Math.abs(J.rate) / w * 100)+' of body weight a week'+
+      (J.kind === "bulk" ? ' \u00b7 over '+(J.span+1)+' days' : '')+'</div>';
 }
 /* One date span for the weight chart and the waist chart under it, so a date
    sits at the same x on both. Normally that is just the weigh-ins; a tape
@@ -5175,10 +5342,50 @@ function maintLegend(span, tail){
   return '<div class="t-cap" style="color:var(--label3);padding:2px 16px '+(tail?'14px':'8px')+
     ';line-height:1.55"><span style="color:var(--maint)">▮</span> maintenance: '+
     (earlier ? earlier+' earlier, then ' : '')+parts.join(', ')+'. The trend line turns '+
-    'this colour wherever the deficit was deliberately off, so a flat or rising stretch '+
+    'this colour wherever the plan was deliberately at maintenance, so a flat or rising stretch '+
     'there is the plan working, not a stall.</div>';
 }
-function chartSVG(ma, span){
+/* PHASE SWITCHES. A dashed line where a cut turned into a bulk or back, so the
+   climb after it reads as the plan changing rather than the cut slipping. The
+   running bulk comes from its start date; finished ones from bulkLog, which
+   setGoal writes when a bulk is switched off, so the line outlives the bulk
+   instead of vanishing the day you cut again. Each line sits on the boundary
+   between two days, the way the maintenance ribbon's edges do. */
+function phaseSwitches(a, b){
+  var out = [];
+  (S.plan.bulkLog || []).forEach(function(r){
+    out.push({d:r.from, to:"bulk"});
+    out.push({d:shift(r.to, 1), to:"cut"});
+  });
+  if(bulking(today)) out.push({d:bulkStart(), to:"bulk"});
+  return out.filter(function(s){ return s.d > a && s.d <= b; })
+            .sort(function(p, q){ return p.d < q.d ? -1 : 1; });
+}
+/* The label names the phase that starts at the line. Right of it where
+   there's room; a bulk that began this week sits at the chart's right edge,
+   so there it goes on the left with an arrow pointing at the line. */
+function phaseLines(sw, t0, XT, top, bottom, W){
+  return sw.map(function(s){
+    var x = XT(dayDiff(s.d, t0) - 0.5), xs = x.toFixed(1), room = W - x > 34;
+    return '<line x1="'+xs+'" y1="'+(top-3)+'" x2="'+xs+'" y2="'+bottom+'" stroke="var(--label)" '+
+      'stroke-width="1.4" stroke-dasharray="2 3" opacity=".7"/>'+
+      '<text x="'+(room ? x+4 : x-4).toFixed(1)+'" y="'+(top-5)+'" font-size="10.5" '+
+      'font-weight="600" fill="var(--label)" text-anchor="'+(room ? 'start' : 'end')+'">'+
+      (room ? s.to : s.to+' \u2192')+'</text>';
+  }).join("");
+}
+function phaseLegend(span, tail){
+  var sw = phaseSwitches(span.from, span.to);
+  if(!sw.length) return "";
+  var parts = sw.slice(-3).map(function(s){ return s.to+' from <b>'+fmtShortMid(s.d)+'</b>'; });
+  parts[0] = parts[0].charAt(0).toUpperCase() + parts[0].slice(1);
+  var rd = bulkRefillDay(today), fresh = sw[sw.length-1].to === "bulk" && rd >= 0 && rd < BULK_REFILL_DAYS;
+  return '<div class="t-cap" style="color:var(--label3);padding:2px 16px '+(tail?'14px':'8px')+
+    ';line-height:1.55"><span style="color:var(--label2)">\u2506</span> '+parts.join(', ')+'.'+
+    (fresh ? ' The line climbs faster for the first two weeks after it: glycogen and the water '+
+      'it holds coming back, not fat.' : '')+'</div>';
+}
+function chartSVG(ma, span, J){
   /* Only the range on show. The averages were taken over everything, so the
      first visible point is still a real 7-day average, not a single morning. */
   if(span) ma = ma.filter(function(p){ return p.d >= span.from && p.d <= span.to; });
@@ -5304,7 +5511,22 @@ function chartSVG(ma, span){
      that moved had no explanation. Shade the week each average covers, mark
      the two points, and draw the step between them. The dates stay out of the
      plot — they collided with the axis — and live in the caption instead. */
-  var marks = "", wr = weeklyRate();
+  var bj = J && J.kind === "bulk" ? J : null;
+  var marks = "", wr = bj ? null : weeklyRate();
+  /* a bulk's verdict is the line, so the line is what's drawn: shaded over
+     the weeks it was fitted to, dashed through them, dot at today */
+  if(bj && bj.line && bj.from >= t0){
+    var bx1 = XT(dayDiff(bj.from, t0)), bx2 = XT(dayDiff(bj.to, t0));
+    var by1 = Y(bj.line.a), by2 = Y(bj.line.a + bj.line.b * bj.span);
+    marks += '<rect x="'+bx1.toFixed(1)+'" y="'+padT+'" width="'+Math.max(3, bx2-bx1).toFixed(1)+
+        '" height="'+(H-padT-padB)+'" fill="var(--ember)" opacity=".12"/>'+
+      '<line x1="'+bx1.toFixed(1)+'" y1="'+(padT+0.5)+'" x2="'+bx2.toFixed(1)+'" y2="'+(padT+0.5)+
+        '" stroke="var(--ember)" stroke-width="2" opacity=".85"/>'+
+      '<line x1="'+bx1.toFixed(1)+'" y1="'+by1.toFixed(1)+'" x2="'+bx2.toFixed(1)+'" y2="'+by2.toFixed(1)+
+        '" stroke="var(--ember)" stroke-width="1.6" stroke-dasharray="5 3"/>'+
+      '<circle cx="'+bx2.toFixed(1)+'" cy="'+by2.toFixed(1)+'" r="4.6" fill="var(--ember)" '+
+        'stroke="var(--card)" stroke-width="1.5"/>';
+  }
   if(wr){
     var iOf = function(dstr){
       for(var q=0;q<n;q++) if(ma[q].d === dstr) return q;
@@ -5345,10 +5567,12 @@ function chartSVG(ma, span){
         'fill="var(--ember)" stroke="var(--card)" stroke-width="1.5"/>';
     }
   }
+  var sw = phaseSwitches(t0, t1);
   return '<svg class="chart" viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="xMidYMid meet" '+
       'role="img" aria-label="Weight trend over '+(totalDays+1)+' days, '+n+' weigh-ins'+
-      (ivs.length ? ', maintenance stretches in blue' : '')+'">'+
-    grid + marks + goalLine +
+      (ivs.length ? ', maintenance stretches in blue' : '')+
+      sw.map(function(s){ return ', '+s.to+' from '+fmtShortMid(s.d); }).join('')+'">'+
+    grid + phaseLines(sw, t0, XT, padT, H-padB, W) + marks + goalLine +
     raw + dots+
     (avg ? '<path d="'+avg+'" fill="none" stroke="var(--blue)" stroke-width="2.6" stroke-linecap="round" '+
       'stroke-linejoin="round"/>' : '')+
@@ -5412,9 +5636,10 @@ function waistChartSVG(span){
   var f = function(dstr){
     return new Date(dstr+"T12:00").toLocaleDateString(undefined,{day:"numeric",month:"short"});
   };
+  var XT = function(t){ return padL + (W-padL-padR) * (t / totalDays); };
   return '<svg class="chart" viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="xMidYMid meet" '+
       'role="img" aria-label="Waist trend over '+(totalDays+1)+' days, '+n+' readings">'+
-    grid +
+    grid + phaseLines(phaseSwitches(t0, t1), t0, XT, padT, H-padB, W) +
     '<path d="'+solid+'" fill="none" stroke="var(--label3)" stroke-width="1.4" '+
       'stroke-linejoin="round"/>'+
     (gaps ? '<path d="'+gaps+'" fill="none" stroke="var(--label3)" stroke-width="1.4" '+
@@ -5428,7 +5653,7 @@ function waistChartSVG(span){
   '</svg>';
 }
 function ledger(){
-  var h="", tot=0, cnt=0, plan=0, foodDays=0;
+  var h="", tot=0, cnt=0, plan=0, foodDays=0, pf = phaseFrom(), other = 0;
   /* The last seven COMPLETE days. This used to start at i=0 and include today,
      so at nine in the morning a day with nothing logged yet contributed its
      whole burn as a 2,000 kcal "real deficit" and the total read like a
@@ -5445,7 +5670,10 @@ function ledger(){
     var def = e.k ? (b.actual - e.k) : b.actual;
     /* A not-fully-logged day's "deficit" is just the meals that never got
        written down, so it is shown as unknown and kept out of the total. */
-    if(e.k && !x.mx && !x.partial){ tot += def; plan += b.deficit; foodDays++; }
+    /* a day from the phase before shows, but isn't totted up with this one */
+    var prev = pf && d < pf;
+    if(prev) other++;
+    if(e.k && !x.mx && !x.partial && !prev){ tot += def; plan += b.deficit; foodDays++; }
     cnt++;
     h += '<div class="kv"><span>'+new Date(d+"T12:00").toLocaleDateString(undefined,{weekday:"short"})+
       (e.k?'':' <span style="color:var(--label3)">(no food)</span>')+
@@ -5453,13 +5681,17 @@ function ledger(){
       (e.k?Math.round(e.k)+' eaten \u00b7 '+Math.round(b.actual)+' out \u00b7 '+
            (b.deficit < 0 ? '+'+Math.round(-b.deficit)+' surplus planned' : Math.round(b.deficit)+' planned')
            :'burn only')+
+      (prev ? ' \u00b7 '+(bulking(today) ? 'cut' : 'bulk') : '')+
       (x.mx?' \u00b7 maintenance':'')+(x.partial?' \u00b7 not fully logged':'')+'</span></span><span>'+
       (x.partial ? '?' : (def>=0?"\u2212":"+")+Math.abs(Math.round(def)))+'</span></div>';
   }
   if(!cnt) return '<div class="empty">Nothing logged in the last 7 days.</div>';
   /* a bulk's week reads as a surplus and a gain, the same numbers turned round */
-  if(plan < 0 || (isBulk() && plan <= 0)){
-    h += '<div class="kv tot"><span>Real surplus</span><span>'+Math.round(-tot)+' kcal</span></div>';
+  if(other && !foodDays) return h + '<div class="note">The totals start with your '+
+    (bulking(today) ? 'bulk' : 'cut')+' on '+fmtShortMid(pf)+'.</div>';
+  if(bulking(today) || plan < 0){
+    h += '<div class="kv tot"><span>Real surplus'+(other ? ' since '+fmtShortMid(pf) : '')+
+      '</span><span>'+Math.round(-tot)+' kcal</span></div>';
     if(foodDays){
       h += '<div class="kv"><span>Planned over those '+foodDays+' day'+(foodDays===1?'':'s')+
         '</span><span>'+Math.round(-plan)+' kcal</span></div>'+
@@ -5469,12 +5701,16 @@ function ledger(){
         h += '<div class="note">'+(gapB < 0
           ? 'You came in <b>'+Math.round(-gapB)+' kcal short</b> of the planned surplus over those days, '+
             'about '+n1(-gapB/kcalPerKgGain())+' kg less gained.'
-          : 'You ate <b>'+Math.round(gapB)+' kcal past</b> the planned surplus. Past a lean surplus the '+
-            'extra is mostly fat, so it\u2019s worth noticing if it keeps happening.')+'</div>';
+          : 'You ate <b>'+Math.round(gapB)+' kcal past</b> the planned surplus. '+
+            (bulkRefillDay(today) >= 0 && bulkRefillDay(today) <= BULK_REFILL_DAYS
+              ? 'In the first two weeks a lot of that tops up glycogen rather than fat. Later, past a lean '+
+                'surplus the extra is mostly fat, so it\u2019s worth noticing if it becomes the usual.'
+              : 'Past a lean surplus the extra is mostly fat, so it\u2019s worth noticing if it keeps happening.'))+'</div>';
     }
     return h;
   }
-  h += '<div class="kv tot"><span>Real deficit</span><span>'+Math.round(tot)+' kcal</span></div>';
+  h += '<div class="kv tot"><span>Real deficit'+(other ? ' since '+fmtShortMid(pf) : '')+
+    '</span><span>'+Math.round(tot)+' kcal</span></div>';
   if(foodDays){
     h += '<div class="kv"><span>Planned over those '+foodDays+' day'+(foodDays===1?'':'s')+
       '</span><span>'+Math.round(plan)+' kcal</span></div>'+
@@ -5603,9 +5839,10 @@ function viewSetup(){
     numRow("Fat","\u2248"+n1(fatTargetNow()/Math.max(1, latestWeight()))+" g per kg \u00b7 fixed like protein; "+
       "carbs take the rest of the day. Rises only to stay at 20% of a very big day",
       P.fatTarget, "setP('fatTarget',this.value)", "5", "g")+
-    numRow("Goal weight","where the plan ends", P.goalWeight, "setP('goalWeight',this.value)", "0.5", "kg")+
-    numRow("Goal body fat","", P.goalBF, "setP('goalBF',this.value)", "0.5", "%")+
-    numRow("Lean lost per kilo","share of each kilo down that comes off as lean, not fat. "+
+    numRow("Goal weight", isBulk() ? "where your next cut ends" : "where the plan ends",
+      P.goalWeight, "setP('goalWeight',this.value)", "0.5", "kg")+
+    numRow("Goal body fat", isBulk() ? "for your next cut" : "", P.goalBF, "setP('goalBF',this.value)", "0.5", "%")+
+    numRow("Lean lost per kilo",(isBulk() ? "on a cut: " : "")+"share of each kilo down that comes off as lean, not fat. "+
       "15% is a good outcome while lifting and eating protein; 25% is ordinary",
       Math.round(pnum(P.leanLossShare,0.15)*100),
       "setP('leanLossShare',this.value/100)", "5", "%")+
@@ -5624,12 +5861,17 @@ function viewSetup(){
       Math.round(P.rateTol*100), "setP('rateTol',this.value/100)", "5", "%")+
   '</div>'+
   planEditor()+
-  '<div class="card"><div class="note"><b>Where the deficit comes from.</b> Not from a number you '+
+  (isBulk()
+    ? '<div class="card"><div class="note"><b>Where the surplus comes from.</b> The surplus and ramp '+
+      'above, added to your burn each day, and <i>frozen onto each day once that day is in the past</i>, '+
+      'so changing the surplus never re-prices a day you already ate. Changing it also restarts the '+
+      'four-week check on Trend, so the new figure is judged on its own weeks.</div></div>'
+    : '<div class="card"><div class="note"><b>Where the deficit comes from.</b> Not from a number you '+
     'type here. It is a function of your trend weight against the bands above, and it is '+
     '<i>frozen onto each day once that day is in the past</i>. That is the whole point: with one '+
     'global deficit, stepping down from 800 to 600 re-priced every day you had already logged, so '+
     'a day you hit exactly would start claiming you had under-eaten by 200. History is now '+
-    'permanent \u2014 each day keeps the deficit that was genuinely in force.</div></div>'+
+    'permanent \u2014 each day keeps the deficit that was genuinely in force.</div></div>')+
   ghSection()+
   '<h2 class="t-section" style="margin:26px 0 8px 4px">Backup</h2><div class="card">'+
     '<div style="padding:12px;display:flex;flex-direction:column;gap:8px">'+
@@ -5724,8 +5966,8 @@ function planEditor(){
   if(!pl.windows.length) h += '<div class="empty">None set.</div>';
   pl.windows.forEach(function(w,i){
     h += '<div class="row"><div class="grow"><div class="ttl t-body">'+esc(w.label||"Maintenance")+'</div>'+
-      '<div class="sub2 t-foot">'+w.from+' \u2192 '+w.to+' \u00b7 deficit '+
-      Math.round(+w.deficit||0)+'</div></div>'+
+      '<div class="sub2 t-foot">'+w.from+' \u2192 '+w.to+' \u00b7 '+
+      (+w.deficit ? 'deficit '+Math.round(+w.deficit) : 'maintenance')+'</div></div>'+
       '<button class="del ctl" data-press onclick="rmWindow('+i+')">\u2296</button></div>';
   });
   h += '<div style="padding:12px;display:flex;flex-direction:column;gap:8px">'+
@@ -5764,10 +6006,17 @@ function bulkEditor(){
    back on within a week, which keeps its ramp where it was. */
 function setGoal(m){
   if(!S.plan.bulk) S.plan.bulk = {surplus:250, rampWeeks:3, start:null, leanShare:0.5, bfLimit:18, fromDeficit:0};
-  var B = S.plan.bulk;
+  var B = S.plan.bulk, was = S.plan.goal, log = S.plan.bulkLog || (S.plan.bulkLog = []);
   S.plan.goal = m === "bulk" ? "bulk" : "cut";
-  if(S.plan.goal === "bulk" && !(B.start && dayDiff(today, B.start) >= 0 && dayDiff(today, B.start) <= 7))
-    B.start = today;
+  /* a bulk that ran at least a day is kept, so the chart can still mark it */
+  if(was === "bulk" && S.plan.goal === "cut" && B.start && B.start < today)
+    log.push({from:B.start, to:shift(today, -1)});
+  if(S.plan.goal === "bulk"){
+    if(B.start && dayDiff(today, B.start) >= 0 && dayDiff(today, B.start) <= 7){
+      /* the same bulk back on: it never ended, so it isn't a finished one */
+      if(log.length && log[log.length-1].from === B.start) log.pop();
+    } else B.start = today;
+  }
   _bulkBase = null; S.pm = Date.now(); invalidateCal(); save(); render();
   toast(S.plan.goal === "bulk" ? "Bulk mode: Ahjo" : "Cut mode");
 }
@@ -5776,7 +6025,10 @@ function setBulk(k, v){
   if(isNaN(n)) return;                      // mid-edit; the next keystroke settles it
   var B = S.plan.bulk;
   if(k === "leanSharePct") B.leanShare = Math.max(0.2, Math.min(0.8, n / 100));
-  else if(k === "surplus") B.surplus = Math.max(0, Math.min(BULK_MAX, n));
+  else if(k === "surplus"){
+    B.surplus = Math.max(0, Math.min(BULK_MAX, n));
+    if(bulking(today)) B.changed = today;   // the four-week judge starts over
+  }
   else if(k === "rampWeeks") B.rampWeeks = Math.max(0, Math.min(12, Math.round(n)));
   else if(k === "bfLimit") B.bfLimit = Math.max(10, Math.min(30, n));
   else if(k === "fromDeficit") B.fromDeficit = Math.max(0, Math.min(BULK_MAX, n));
@@ -6222,8 +6474,9 @@ function copyDay(){
     ", sport "+Math.round(b.sport)+(b.sp ? " ("+b.sp.sessions.map(function(q){
       return q.sport.name.toLowerCase()+" "+Math.round(q.mins)+" min"; }).join(", ")+")" : "")+
     ", TEF "+Math.round(b.tefEarned)+")");
-  lines.push("Target was "+Math.round(b.target)+" on a "+Math.round(b.deficit)+" deficit");
-  lines.push("Real deficit: "+Math.round(b.actual-e.k));
+  lines.push("Target was "+Math.round(b.target)+" on a "+(b.deficit < 0
+    ? Math.round(-b.deficit)+" surplus" : Math.round(b.deficit)+" deficit"));
+  lines.push(e.k > b.actual ? "Real surplus: "+Math.round(e.k-b.actual) : "Real deficit: "+Math.round(b.actual-e.k));
   copy(lines.join("\n"), "Day copied — round-trips straight back in");
 }
 /* This was printing "NEAT NaN" and "steps × undefined" — it still referenced
